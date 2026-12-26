@@ -9,6 +9,7 @@ roblox-animation/
 ├── engines/
 │   ├── animated-shorts-kit/        # Three.js + Remotion viral story shorts kit
 │   ├── blocky-3d-story-video/      # Three.js + Remotion blocky 3D story engine & SFX
+│   ├── free-shorts-skill/          # Town Story Engine (free-shorts-skill edition + Sketchfab props)
 │   ├── gigabyte-kit/               # GigaByte Blender Python toolkit
 │   ├── nocodehack-roblox-engine/   # NoCodeHack Roblox Engine (1,100+ GLB assets + skill)
 │   ├── town-story-engine/          # "In this town..." full production engine & Claude skills
@@ -37,6 +38,7 @@ roblox-animation/
 | [**animated-shorts-kit**](engines/animated-shorts-kit) | Three.js, Remotion, TypeScript | Viral-style animated story shorts kit supporting both flat-2D-in-3D toon and blocky 3D styles. | [SKILL.md](engines/animated-shorts-kit/SKILL.md) |
 | [**nocodehack-roblox-engine**](engines/nocodehack-roblox-engine) | Python, GLB/3D Assets | Full Roblox-style 9:16 animation engine with 1,100+ bundled GLB props/characters, audio, and agent skill. | [README.md](engines/nocodehack-roblox-engine/README.md) · [SKILL.md](engines/nocodehack-roblox-engine/skills/roblox-engine/SKILL.md) |
 | [**town-story-engine**](engines/town-story-engine) | Python, Blender, Claude Skills | End-to-end "In this town..." production engine with character builder, staging, voiceover, and QA skills. | [README.md](engines/town-story-engine/README.md) · [CLAUDE.md](engines/town-story-engine/CLAUDE.md) |
+| [**free-shorts-skill**](engines/free-shorts-skill) | Python, Blender, Claude Skills | Town Story Engine (`free-shorts-skill` edition) with expanded Python scripts, generated facial expressions, and Sketchfab GLB props. | [README.md](engines/free-shorts-skill/README.md) · [CLAUDE.md](engines/free-shorts-skill/CLAUDE.md) · [CHANGELOG.md](engines/free-shorts-skill/CHANGELOG.md) |
 | [**gigabyte-kit**](engines/gigabyte-kit) | Python (Blender) | Modular Blender Python kit (`cast`, `director`, `faces`, `look`, `mats`, `post`, `render`, `story`, `town`). | [gigabyte-kit/](engines/gigabyte-kit) |
 | [**video-replicate**](engines/video-replicate) | JavaScript, FFmpeg, Assets | Skill and asset library for replicating the editing of a reference video shot-by-shot and frame-by-frame. | [README.md](engines/video-replicate/README.md) · [SKILL.md](engines/video-replicate/SKILL.md) |
 
