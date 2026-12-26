@@ -1,0 +1,29 @@
+# Keep local source archives out of Git (extracted into engines/ and skills/)
+/*.zip
+/*.skill
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+__MACOSX/
+.vscode/
+.idea/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Node / Remotion
+node_modules/
+.cache/
+dist/
+build/
+out/
+
+# Secrets & logs
+.env
+.env.local
+.env.*.local
+*.log
