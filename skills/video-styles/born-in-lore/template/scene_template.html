@@ -1,0 +1,2138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<style>
+  @font-face { font-family: 'PirataOne'; src: url('fonts/PirataOne.ttf') format('truetype'); font-weight: 400; font-style: normal; }
+  @font-face { font-family: 'AlfaSlabOne'; src: url('fonts/AlfaSlabOne.ttf') format('truetype'); font-weight: 400; font-style: normal; }
+  @font-face { font-family: 'CinzelBold'; src: url('fonts/CinzelBold.ttf') format('truetype'); font-weight: 700; font-style: normal; }
+  @font-face { font-family: 'MontserratBold'; src: url('fonts/MontserratBold.ttf') format('truetype'); font-weight: 800; font-style: normal; }
+  @font-face { font-family: 'AlegreyaItalic'; src: url('fonts/AlegreyaItalic.ttf') format('truetype'); font-weight: 500; font-style: italic; }
+  html, body { margin: 0; padding: 0; background: #000; overflow: hidden; width: 1920px; height: 1080px; }
+  canvas { display: block; width: 1920px; height: 1080px; }
+</style>
+<script src="vendor/three.min.js"></script>
+</head>
+<body>
+<canvas id="c" width="1920" height="1080"></canvas>
+<script>
+const W = 1920, H = 1080, FPS = 30;
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+const off1 = document.createElement('canvas'); off1.width = W; off1.height = H;
+const octx1 = off1.getContext('2d');
+const off2 = document.createElement('canvas'); off2.width = W; off2.height = H;
+const octx2 = off2.getContext('2d');
+
+const clamp01 = (x) => (x < 0 ? 0 : x > 1 ? 1 : x);
+const lerp = (a, b, t) => a + (b - a) * t;
+const mulberry32 = (s) => () => { s |= 0; s = (s + 0x6D2B79F5) | 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+const easeOutQuad = (t) => 1 - (1 - clamp01(t)) ** 2;
+const easeOutCubic = (t) => 1 - (1 - clamp01(t)) ** 3;
+const easeInCubic = (t) => clamp01(t) ** 3;
+const easeInOutCubic = (t) => { t = clamp01(t); return t < 0.5 ? 4 * t ** 3 : 1 - ((-2 * t + 2) ** 3) / 2; };
+
+function shakeOffset(frame, trigger, dur = 10, ampX = 20, ampY = 14) {
+  const sf = frame - trigger;
+  if (sf < 0 || sf >= dur) return { x: 0, y: 0 };
+  const env = 0.84 ** sf;
+  return { x: (sf % 2 === 0 ? -1 : 1) * ampX * env, y: Math.cos(sf * 1.55) * ampY * env };
+}
+
+// ============================================================================
+// SKY-ONLY 2D PLATES + PRE-CACHED DOF BLURRED VERSIONS (ZERO AI STRUCTURES!)
+// ============================================================================
+const skyPlates = {};
+const skyPlatesBlur = {};
+const dofCv = document.createElement('canvas');
+const dofCtx = dofCv.getContext('2d');
+
+function drawDOFLayer(c, src, blurW = 768, blurH = 432, hazeRgba = null) {
+  dofCv.width = blurW; dofCv.height = blurH;
+  dofCtx.clearRect(0, 0, blurW, blurH);
+  dofCtx.imageSmoothingEnabled = true; dofCtx.imageSmoothingQuality = 'high';
+  dofCtx.drawImage(src, 0, 0, blurW, blurH);
+  c.save();
+  c.imageSmoothingEnabled = true; c.imageSmoothingQuality = 'high';
+  c.drawImage(dofCv, 0, 0, W, H);
+  if (hazeRgba) { c.fillStyle = hazeRgba; c.fillRect(0, 0, W, H); }
+  c.restore();
+}
+
+function landHold(lf, moveDur = 18, totalDur = 60, drift = 0.08) {
+  if (lf <= moveDur) return lerp(0, 1 - drift, easeOutCubic(lf / Math.max(1, moveDur)));
+  return (1 - drift) + drift * clamp01((lf - moveDur) / Math.max(1, totalDur - moveDur));
+}
+
+function loadPlate(key, src) {
+  return new Promise((res, rej) => {
+    const img = new Image();
+    img.onload = () => {
+      const cv = document.createElement('canvas'); cv.width = W + 140; cv.height = H + 140;
+      cv.getContext('2d').drawImage(img, 0, 0, W + 140, H + 140);
+      skyPlates[key] = cv;
+      // Pre-cache silky 8px Gaussian-blurred plate once at startup (zero per-frame cost!)
+      const bcv = document.createElement('canvas'); bcv.width = W + 140; bcv.height = H + 140;
+      const bctx = bcv.getContext('2d'); bctx.filter = 'blur(8px)';
+      bctx.drawImage(cv, 0, 0); bctx.filter = 'none';
+      skyPlatesBlur[key] = bcv;
+      res();
+    };
+    img.onerror = rej;
+    img.src = src;
+  });
+}
+const bgLoadPromise = Promise.all([
+  loadPlate('night', 'bgs/bg_sky_carpathians.png'),
+  loadPlate('ember', 'bgs/bg_sky_ember_storm.png')
+]);
+
+// ============================================================================
+// THREE.JS CALIBRATED 3D-IN-2D ENGINE (ANTI-WASHOUT + WORLD-SPACE UVs)
+// ============================================================================
+const glRenderer = new THREE.WebGLRenderer({ alpha: true, antialias: true, preserveDrawingBuffer: true });
+glRenderer.setSize(W, H);
+glRenderer.setPixelRatio(1);
+glRenderer.outputEncoding = THREE.sRGBEncoding;
+
+// Calibrated 3-Step Toon Ramp [55, 145, 255] -> crisp shadow / mid / lit bands, zero blown highlights!
+const toonData = new Uint8Array([
+  55, 55, 55, 255,
+  148, 148, 148, 255,
+  255, 255, 255, 255
+]);
+const toonGrad = new THREE.DataTexture(toonData, 3, 1, THREE.RGBAFormat);
+toonGrad.minFilter = THREE.NearestFilter;
+toonGrad.magFilter = THREE.NearestFilter;
+toonGrad.needsUpdate = true;
+
+function toonMat(hex, opts = {}) {
+  return new THREE.MeshToonMaterial({ color: hex, gradientMap: toonGrad, ...opts });
+}
+
+// World-Space Cloned Texture Helper -> ZERO stretched bricks, planks, tiles or shingles!
+function uvClone(baseTex, rx, ry) {
+  const t = baseTex.clone();
+  t.wrapS = THREE.RepeatWrapping;
+  t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(rx, ry);
+  t.needsUpdate = true;
+  return t;
+}
+
+function makeCanvasTex(drawFn, size = 512) {
+  const cv = document.createElement('canvas'); cv.width = size; cv.height = size;
+  drawFn(cv.getContext('2d'), size);
+  const tex = new THREE.CanvasTexture(cv);
+  tex.wrapS = THREE.RepeatWrapping; tex.wrapT = THREE.RepeatWrapping;
+  tex.encoding = THREE.sRGBEncoding;
+  return tex;
+}
+
+const texStoneMasonry = makeCanvasTex((c, s) => {
+  c.fillStyle = '#333138'; c.fillRect(0, 0, s, s);
+  const rows = 8, rh = s / rows, rng = mulberry32(11);
+  for (let r = 0; r < rows; r++) {
+    const cols = 4, cw = s / cols, off = (r % 2) * (cw / 2);
+    for (let k = -1; k <= cols; k++) {
+      const bx = k * cw + off;
+      const shade = 44 + Math.floor(rng() * 24);
+      c.fillStyle = `rgb(${shade + 4},${shade + 2},${shade + 9})`;
+      c.fillRect(bx + 4, r * rh + 4, cw - 8, rh - 8);
+      // subtle top highlight lip
+      c.fillStyle = 'rgba(255,255,255,0.06)';
+      c.fillRect(bx + 6, r * rh + 5, cw - 12, 5);
+      // ink mortar border
+      c.strokeStyle = '#09080c'; c.lineWidth = 5;
+      c.strokeRect(bx + 2, r * rh + 2, cw - 4, rh - 4);
+    }
+    // occasional crack
+    if (r % 3 === 1) {
+      c.strokeStyle = '#0c0b10'; c.lineWidth = 3;
+      const cx = rng() * s * 0.7 + 60;
+      c.beginPath(); c.moveTo(cx, r * rh + 6); c.lineTo(cx + 12, r * rh + rh * 0.5); c.lineTo(cx + 5, r * rh + rh - 6); c.stroke();
+    }
+  }
+});
+
+const texStoneTiles = makeCanvasTex((c, s) => {
+  c.fillStyle = '#1b2028'; c.fillRect(0, 0, s, s);
+  const n = 4, sz = s / n, rng = mulberry32(22);
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+    const v = 30 + Math.floor(rng() * 14);
+    c.fillStyle = `rgb(${v},${v + 5},${v + 12})`;
+    c.fillRect(x * sz + 4, y * sz + 4, sz - 8, sz - 8);
+    c.fillStyle = 'rgba(200,220,255,0.05)';
+    c.fillRect(x * sz + 6, y * sz + 6, sz - 12, 6);
+    c.strokeStyle = '#07090d'; c.lineWidth = 6;
+    c.strokeRect(x * sz, y * sz, sz, sz);
+  }
+});
+
+const texStainedGlass = makeCanvasTex((c, s) => {
+  c.fillStyle = '#0d2618'; c.fillRect(0, 0, s, s);
+  const st = 64;
+  for (let y = 0; y < s; y += st) for (let x = 0; x < s; x += st) {
+    const even = ((x + y) / st) % 2 === 0;
+    c.fillStyle = even ? '#26a358' : '#b88a32';
+    c.beginPath(); c.moveTo(x + st / 2, y); c.lineTo(x + st, y + st / 2); c.lineTo(x + st / 2, y + st); c.lineTo(x, y + st / 2); c.closePath();
+    c.fill();
+    c.strokeStyle = '#060908'; c.lineWidth = 6; c.stroke();
+  }
+  // gothic lead vertical muntins
+  c.strokeStyle = '#060908'; c.lineWidth = 10;
+  c.beginPath(); c.moveTo(s / 2, 0); c.lineTo(s / 2, s); c.stroke();
+});
+
+const texWoodPlanks = makeCanvasTex((c, s) => {
+  const rows = 8, rh = s / rows, rng = mulberry32(33);
+  for (let r = 0; r < rows; r++) {
+    const br = 96 + Math.floor(rng() * 24), bg = 58 + Math.floor(rng() * 14), bb = 34 + Math.floor(rng() * 10);
+    c.fillStyle = `rgb(${br},${bg},${bb})`; c.fillRect(0, r * rh, s, rh);
+    // wood grain curves
+    c.strokeStyle = 'rgba(22,10,4,0.34)'; c.lineWidth = 2.5;
+    for (let g = 0; g < 2; g++) {
+      const gy = r * rh + rh * (0.28 + g * 0.42);
+      c.beginPath(); c.moveTo(0, gy); c.bezierCurveTo(s * 0.3, gy - 6, s * 0.65, gy + 7, s, gy - 2); c.stroke();
+    }
+    // horizontal ink seam + shadow under lip
+    c.fillStyle = '#090503'; c.fillRect(0, r * rh, s, 6);
+    c.fillStyle = 'rgba(0,0,0,0.22)'; c.fillRect(0, r * rh + 6, s, 5);
+    // vertical plank joint + 4 iron nail heads
+    const jx = ((r * 179 + 90) % (s - 90)) + 45;
+    c.fillStyle = '#090503'; c.fillRect(jx, r * rh, 5, rh);
+    c.fillStyle = '#18100b';
+    [jx - 14, jx + 19].forEach((nx) => {
+      c.beginPath(); c.arc(nx, r * rh + rh * 0.30, 4, 0, Math.PI * 2); c.fill();
+      c.beginPath(); c.arc(nx, r * rh + rh * 0.72, 4, 0, Math.PI * 2); c.fill();
+    });
+  }
+});
+
+// Overlapping dark slate shingles (NO beach-ball stripes!)
+const texShingles = makeCanvasTex((c, s) => {
+  c.fillStyle = '#252932'; c.fillRect(0, 0, s, s);
+  const rows = 8, rh = s / rows, cols = 6, cw = s / cols, rng = mulberry32(44);
+  for (let r = 0; r < rows; r++) {
+    const off = (r % 2) * (cw / 2);
+    for (let k = -1; k <= cols; k++) {
+      const x = k * cw + off, y = r * rh;
+      const v = 36 + Math.floor(rng() * 18);
+      c.fillStyle = `rgb(${v},${v + 4},${v + 12})`;
+      c.beginPath(); c.moveTo(x, y); c.lineTo(x + cw, y); c.lineTo(x + cw, y + rh * 0.85);
+      c.quadraticCurveTo(x + cw / 2, y + rh * 1.12, x, y + rh * 0.85); c.closePath();
+      c.fill(); c.strokeStyle = '#08090d'; c.lineWidth = 4; c.stroke();
+    }
+  }
+});
+
+const texBarrel = makeCanvasTex((c, s) => {
+  const cols = 10, cw = s / cols, rng = mulberry32(55);
+  for (let i = 0; i < cols; i++) {
+    const v = 78 + Math.floor(rng() * 20);
+    c.fillStyle = `rgb(${v},${Math.floor(v * 0.58)},${Math.floor(v * 0.34)})`;
+    c.fillRect(i * cw, 0, cw, s);
+    c.fillStyle = '#080503'; c.fillRect(i * cw, 0, 5, s);
+  }
+});
+
+const texTent = makeCanvasTex((c, s) => {
+  c.fillStyle = '#8d8370'; c.fillRect(0, 0, s, s);
+  c.strokeStyle = '#14110c'; c.lineWidth = 5;
+  for (let x = 64; x < s; x += 128) { c.beginPath(); c.moveTo(x, 0); c.lineTo(x, s); c.stroke(); }
+  c.strokeStyle = 'rgba(20,16,12,0.32)'; c.lineWidth = 3; c.setLineDash([10, 8]);
+  for (let y = 72; y < s; y += 120) { c.beginPath(); c.moveTo(0, y); c.lineTo(s, y); c.stroke(); }
+  // weathered canvas patch
+  c.setLineDash([6, 4]); c.fillStyle = '#756c5c'; c.fillRect(160, 210, 96, 84); c.strokeRect(160, 210, 96, 84);
+});
+
+const texPine = makeCanvasTex((c, s) => {
+  c.fillStyle = '#162d20'; c.fillRect(0, 0, s, s);
+  c.strokeStyle = '#060a08'; c.lineWidth = 4;
+  for (let y = 32; y < s; y += 48) {
+    c.beginPath();
+    for (let x = 0; x <= s; x += 28) c.lineTo(x, y + ((x / 28) % 2 === 0 ? 0 : 18));
+    c.stroke();
+  }
+  c.fillStyle = '#1e3e2c';
+  for (let y = 16; y < s; y += 64) for (let x = 10; x < s; x += 64) {
+    c.beginPath(); c.moveTo(x, y); c.lineTo(x + 18, y + 26); c.lineTo(x - 10, y + 26); c.closePath(); c.fill();
+  }
+});
+
+const texCloak = makeCanvasTex((c, s) => {
+  c.fillStyle = '#143d22'; c.fillRect(0, 0, s, s);
+  // pleated cloth folds & woven hatch
+  for (let x = 0; x < s; x += 64) {
+    c.fillStyle = x % 128 === 0 ? '#194b2b' : '#0f301a';
+    c.fillRect(x, 0, 64, s);
+    c.strokeStyle = '#07180c'; c.lineWidth = 5;
+    c.beginPath(); c.moveTo(x, 0); c.lineTo(x + 10, s); c.stroke();
+  }
+  // subtle gold hem stripe at bottom
+  c.fillStyle = '#c49638'; c.fillRect(0, s - 36, s, 16);
+  c.strokeStyle = '#070506'; c.lineWidth = 5;
+  c.beginPath(); c.moveTo(0, s - 36); c.lineTo(s, s - 36); c.moveTo(0, s - 20); c.lineTo(s, s - 20); c.stroke();
+});
+
+const texTabard = makeCanvasTex((c, s) => {
+  c.fillStyle = '#164225'; c.fillRect(0, 0, s, s);
+  c.fillStyle = '#c99b3d'; c.fillRect(0, 0, 32, s); c.fillRect(s - 32, 0, 32, s);
+  c.fillStyle = '#070506'; c.fillRect(32, 0, 7, s); c.fillRect(s - 39, 0, 7, s);
+  // Latverian diamond motif down center
+  c.strokeStyle = '#c99b3d'; c.lineWidth = 7;
+  for (let y = 80; y < s; y += 160) {
+    c.beginPath(); c.moveTo(s / 2, y - 40); c.lineTo(s / 2 + 40, y); c.lineTo(s / 2, y + 40); c.lineTo(s / 2 - 40, y); c.closePath(); c.stroke();
+  }
+});
+
+const texChainmail = makeCanvasTex((c, s) => {
+  c.fillStyle = '#232a32'; c.fillRect(0, 0, s, s);
+  c.strokeStyle = '#090c10'; c.lineWidth = 4;
+  for (let y = 16; y < s; y += 32) for (let x = 16; x < s; x += 32) {
+    c.beginPath(); c.arc(x + ((y / 32) % 2) * 14, y, 12, 0, Math.PI * 2); c.stroke();
+  }
+});
+
+const texRomaniTunic = makeCanvasTex((c, s) => {
+  c.fillStyle = '#5c3620'; c.fillRect(0, 0, s, s);
+  c.strokeStyle = '#1f1008'; c.lineWidth = 6;
+  c.beginPath(); c.moveTo(s / 2, 0); c.lineTo(s / 2, s); c.stroke();
+  // folk embroidery diamonds flanking seam
+  c.strokeStyle = '#c99b3d'; c.lineWidth = 6;
+  for (let y = 40; y < s; y += 72) {
+    c.beginPath(); c.moveTo(s / 2 - 36, y); c.lineTo(s / 2 - 20, y - 16); c.lineTo(s / 2 - 4, y); c.lineTo(s / 2 - 20, y + 16); c.closePath(); c.stroke();
+    c.beginPath(); c.moveTo(s / 2 + 36, y); c.lineTo(s / 2 + 20, y - 16); c.lineTo(s / 2 + 4, y); c.lineTo(s / 2 + 20, y + 16); c.closePath(); c.stroke();
+  }
+  c.setLineDash([12, 10]); c.strokeStyle = '#8f2820'; c.lineWidth = 6;
+  c.beginPath(); c.moveTo(0, s - 40); c.lineTo(s, s - 40); c.stroke();
+});
+
+const texSnowGround = makeCanvasTex((c, s) => {
+  c.fillStyle = '#738296'; c.fillRect(0, 0, s, s);
+  const rng = mulberry32(66);
+  // Soft undulating snowdrift contours
+  for (let i = 0; i < 48; i++) {
+    c.fillStyle = i % 3 === 0 ? '#8c9db2' : (i % 3 === 1 ? '#5e6d82' : '#7b8ba0');
+    c.beginPath(); c.ellipse(rng() * s, rng() * s, 32 + rng() * 75, 14 + rng() * 28, (rng() - 0.5) * 0.4, 0, Math.PI * 2); c.fill();
+  }
+  // Subtle organic wheel-rut snow paths & scattered dark stones
+  for (let i = 0; i < 40; i++) {
+    c.fillStyle = 'rgba(35,40,48,0.65)';
+    c.beginPath(); c.ellipse(rng() * s, rng() * s, 3 + rng() * 6, 2 + rng() * 3, rng(), 0, Math.PI * 2); c.fill();
+  }
+});
+
+const texBattlefield = makeCanvasTex((c, s) => {
+  c.fillStyle = '#2d221c'; c.fillRect(0, 0, s, s);
+  const rng = mulberry32(77);
+  for (let i = 0; i < 60; i++) {
+    c.fillStyle = i % 3 === 0 ? '#3a2b22' : (i % 3 === 1 ? '#1e1612' : '#4a3526');
+    c.beginPath(); c.ellipse(rng() * s, rng() * s, 18 + rng() * 50, 10 + rng() * 24, rng(), 0, Math.PI * 2); c.fill();
+  }
+  c.strokeStyle = '#0d0907'; c.lineWidth = 3;
+  for (let i = 0; i < 16; i++) {
+    let x = rng() * s, y = rng() * s;
+    c.beginPath(); c.moveTo(x, y);
+    for (let k = 0; k < 4; k++) { x += (rng() - 0.5) * 65; y += (rng() - 0.5) * 40; c.lineTo(x, y); }
+    c.stroke();
+  }
+});
+
+const texBark = makeCanvasTex((c, s) => {
+  c.fillStyle = '#382215'; c.fillRect(0, 0, s, s);
+  const rng = mulberry32(88);
+  for (let x = 0; x < s; x += 24) {
+    c.fillStyle = (x / 24) % 2 === 0 ? '#2f1c11' : '#442919';
+    c.fillRect(x, 0, 24, s);
+    c.strokeStyle = '#140b06'; c.lineWidth = 4;
+    c.beginPath(); c.moveTo(x, 0); c.bezierCurveTo(x + 8, s * 0.35, x - 6, s * 0.7, x + 2, s); c.stroke();
+  }
+  for (let k = 0; k < 6; k++) {
+    c.fillStyle = '#1e110a';
+    c.beginPath(); c.ellipse(rng() * s, rng() * s, 12, 22, 0, 0, Math.PI * 2); c.fill();
+  }
+});
+
+const texShawl = makeCanvasTex((c, s) => {
+  c.fillStyle = '#7e201b'; c.fillRect(0, 0, s, s);
+  for (let y = 0; y < s; y += 64) {
+    c.fillStyle = '#5c1412'; c.fillRect(0, y, s, 20);
+    c.fillStyle = '#c89a3c'; c.fillRect(0, y + 48, s, 10);
+  }
+  for (let x = 0; x < s; x += 96) {
+    c.fillStyle = 'rgba(200,154,60,0.45)'; c.fillRect(x, 0, 14, s);
+    c.strokeStyle = '#160706'; c.lineWidth = 3; c.strokeRect(x, 0, 14, s);
+  }
+  // bottom tassels border
+  c.fillStyle = '#1a0a08'; c.fillRect(0, s - 28, s, 28);
+  for (let x = 12; x < s; x += 24) {
+    c.fillStyle = '#c89a3c'; c.fillRect(x - 4, s - 28, 8, 28);
+  }
+});
+
+const texRope = makeCanvasTex((c, s) => {
+  c.fillStyle = '#8b724c'; c.fillRect(0, 0, s, s);
+  c.strokeStyle = '#2d2112'; c.lineWidth = 10;
+  for (let y = -s; y < s * 2; y += 44) {
+    c.beginPath(); c.moveTo(0, y); c.lineTo(s, y + 180); c.stroke();
+  }
+});
+
+const texArcaneCircle = makeCanvasTex((c, s) => {
+  c.clearRect(0, 0, s, s);
+  const cx = s / 2, cy = s / 2;
+  c.strokeStyle = '#5bff98'; c.lineWidth = 10;
+  c.beginPath(); c.arc(cx, cy, s * 0.44, 0, Math.PI * 2); c.stroke();
+  c.lineWidth = 6;
+  c.beginPath(); c.arc(cx, cy, s * 0.36, 0, Math.PI * 2); c.stroke();
+  // Hexagram
+  for (let rot = 0; rot < 2; rot++) {
+    c.beginPath();
+    for (let i = 0; i < 3; i++) {
+      const a = rot * Math.PI / 3 + (i * Math.PI * 2) / 3 - Math.PI / 2;
+      const px = cx + Math.cos(a) * s * 0.35, py = cy + Math.sin(a) * s * 0.35;
+      if (i === 0) c.moveTo(px, py); else c.lineTo(px, py);
+    }
+    c.closePath(); c.stroke();
+  }
+  // Tick marks & runes
+  c.lineWidth = 5;
+  for (let i = 0; i < 16; i++) {
+    const a = (i / 16) * Math.PI * 2;
+    c.beginPath();
+    c.moveTo(cx + Math.cos(a) * s * 0.37, cy + Math.sin(a) * s * 0.37);
+    c.lineTo(cx + Math.cos(a) * s * 0.43, cy + Math.sin(a) * s * 0.43);
+    c.stroke();
+  }
+  c.beginPath(); c.arc(cx, cy, s * 0.16, 0, Math.PI * 2); c.stroke();
+});
+
+const texContactShadow = makeCanvasTex((c, s) => {
+  const g = c.createRadialGradient(s / 2, s / 2, s * 0.04, s / 2, s / 2, s * 0.48);
+  g.addColorStop(0, 'rgba(6,8,14,0.68)'); g.addColorStop(0.65, 'rgba(6,8,14,0.28)'); g.addColorStop(1, 'rgba(6,8,14,0)');
+  c.fillStyle = g; c.fillRect(0, 0, s, s);
+}, 256);
+
+function addContactShadow(parent, x, y, z, rx = 0.85, rz = 0.65) {
+  const sh = new THREE.Mesh(new THREE.PlaneGeometry(rx * 2, rz * 2), new THREE.MeshBasicMaterial({ map: texContactShadow, transparent: true, depthWrite: false }));
+  sh.rotation.x = -Math.PI / 2; sh.position.set(x, y + 0.015, z);
+  parent.add(sh);
+  return sh;
+}
+
+const texGrimoirePage = makeCanvasTex((c, s) => {
+  c.fillStyle = '#e2cfa8'; c.fillRect(0, 0, s, s);
+  c.strokeStyle = '#1d140c'; c.lineWidth = 8; c.strokeRect(18, 18, s - 36, s - 36);
+  c.strokeStyle = '#1ea850'; c.lineWidth = 8;
+  c.beginPath(); c.arc(s / 2, s * 0.36, 95, 0, Math.PI * 2); c.stroke();
+  c.beginPath(); c.moveTo(s / 2, s * 0.36 - 80); c.lineTo(s / 2 + 70, s * 0.36 + 50); c.lineTo(s / 2 - 70, s * 0.36 + 50); c.closePath(); c.stroke();
+  c.strokeStyle = '#241a10'; c.lineWidth = 6;
+  for (let y = s * 0.60; y < s - 64; y += 34) {
+    c.beginPath(); c.moveTo(68, y); c.lineTo(s - 68, y); c.stroke();
+  }
+}, 512);
+
+const texCarpathianRoad = makeCanvasTex((c, s) => {
+  c.fillStyle = '#738296'; c.fillRect(0, 0, s, s);
+  const rng = mulberry32(191);
+  // Snowdrifts
+  for (let i = 0; i < 60; i++) {
+    c.fillStyle = i % 3 === 0 ? '#8c9db2' : (i % 3 === 1 ? '#5b6b80' : '#7b8ba0');
+    c.beginPath(); c.ellipse(rng() * s, rng() * s, 40 + rng() * 90, 18 + rng() * 34, (rng() - 0.5) * 0.35, 0, Math.PI * 2); c.fill();
+  }
+  // Curved packed slush/mud wagon ruts down center
+  [-0.08, 0.08].forEach((off, idx) => {
+    c.strokeStyle = 'rgba(42,35,32,0.58)'; c.lineWidth = 34; c.lineCap = 'round';
+    c.beginPath();
+    c.moveTo(s * (0.5 + off), s);
+    c.bezierCurveTo(s * (0.47 + off), s * 0.65, s * (0.53 + off), s * 0.32, s * (0.49 + off + (idx ? 0.01 : -0.01)), 0);
+    c.stroke();
+    c.strokeStyle = 'rgba(24,20,18,0.45)'; c.lineWidth = 10;
+    c.stroke();
+  });
+  for (let i = 0; i < 55; i++) {
+    c.fillStyle = 'rgba(30,36,44,0.65)';
+    c.beginPath(); c.ellipse(rng() * s, rng() * s, 3 + rng() * 6, 2 + rng() * 3, rng(), 0, Math.PI * 2); c.fill();
+  }
+}, 512);
+
+function addInkOutline(mesh, thickness = 0.025, color = 0x070506) {
+  if (thickness <= 0) return mesh;
+  const mat = new THREE.ShaderMaterial({
+    uniforms: { uThick: { value: thickness }, uCol: { value: new THREE.Color(color) } },
+    vertexShader: `uniform float uThick; void main() { vec3 pos = position + normalize(normal) * uThick; gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0); }`,
+    fragmentShader: `uniform vec3 uCol; void main() { gl_FragColor = vec4(uCol, 1.0); }`,
+    side: THREE.BackSide
+  });
+  const outline = new THREE.Mesh(mesh.geometry, mat); outline.renderOrder = -1; mesh.add(outline);
+  return mesh;
+}
+
+function inkPart(geo, hex, thickness = 0.025, opts = {}) {
+  return addInkOutline(new THREE.Mesh(geo, toonMat(hex, opts)), thickness);
+}
+
+// ============================================================================
+// SCULPTED 20+ DETAIL DOCTOR DOOM RIG (ZERO BALLOON SPHERES / BOX FISTS!)
+// ============================================================================
+function buildDoomRig({ silhouette = false, rimColor = 0xff7208, eyeColor = 0xf5b35d, bareHands = false } = {}) {
+  const root = new THREE.Group();
+  const cCloak = silhouette ? 0x050507 : 0xffffff;
+  const cArmor = silhouette ? 0x050507 : 0x6f7985; // Mid-tone brushed steel -> crisp cel bands!
+  const cSteel = silhouette ? 0x050507 : 0x848f9c;
+  const cGold  = silhouette ? 0x050507 : 0xc49538;
+  const cSkin  = 0xb88160; // Scarred warm mid-tone bare skin for forging!
+  const inkCol = silhouette ? rimColor : 0x070506;
+  const inkT   = silhouette ? 0.022 : 0.026;
+
+  const add = (geo, col, t = inkT, opts = {}) => {
+    const m = new THREE.Mesh(geo, silhouette ? new THREE.MeshBasicMaterial({ color: col }) : toonMat(col, opts));
+    return addInkOutline(m, silhouette && t > 0 ? 0.018 : t, inkCol);
+  };
+
+  // 1. V-Tapered Heroic Ribcage / Segmented Breastplate
+  const chestShape = new THREE.Shape();
+  chestShape.moveTo(-0.46, 0); chestShape.lineTo(0.46, 0);
+  chestShape.lineTo(0.76, 1.38); chestShape.lineTo(0.50, 1.56);
+  chestShape.lineTo(-0.50, 1.56); chestShape.lineTo(-0.76, 1.38);
+  chestShape.closePath();
+  const chestGeo = new THREE.ExtrudeGeometry(chestShape, { depth: 0.46, bevelEnabled: true, bevelSize: 0.07, bevelThickness: 0.07, bevelSegments: 2 });
+  chestGeo.center();
+  const torso = add(chestGeo, cArmor, inkT);
+  torso.position.set(0, 1.52, 0.0); root.add(torso);
+
+  if (!silhouette) {
+    // 2. Sculpted Pectoral Armor Plates + 3. Sternum Seam + 4. Perimeter Rivets
+    [-0.26, 0.26].forEach((px, i) => {
+      const pec = add(new THREE.BoxGeometry(0.44, 0.46, 0.14), cSteel, 0.012);
+      pec.position.set(px, 1.84, 0.29); pec.rotation.y = i === 0 ? 0.14 : -0.14; root.add(pec);
+    });
+    const sternum = add(new THREE.BoxGeometry(0.08, 0.92, 0.18), 0x454d58, 0.008);
+    sternum.position.set(0, 1.62, 0.30); root.add(sternum);
+    [[-0.46, 2.02], [0.46, 2.02], [-0.42, 1.48], [0.42, 1.48], [-0.36, 1.12], [0.36, 1.12]].forEach(([rx, ry]) => {
+      const r = add(new THREE.SphereGeometry(0.032, 8, 8), 0x3b424c, 0.007);
+      r.position.set(rx, ry, 0.35); root.add(r);
+    });
+  }
+
+  // 5. Heavy Leather Belt + 6. Sculpted Gold Buckle + 7. Twin Hip Pouches + 8. Bordered Pleated Tabard
+  const belt = add(new THREE.CylinderGeometry(0.50, 0.52, 0.22, 14), 0x261710, silhouette ? 0 : 0.018);
+  belt.position.y = 0.72; belt.scale.set(1.16, 1, 0.72); root.add(belt);
+  const buckle = add(new THREE.BoxGeometry(0.26, 0.23, 0.14), cGold, silhouette ? 0 : 0.014);
+  buckle.position.set(0, 0.72, 0.39); root.add(buckle);
+  if (!silhouette) {
+    [-0.50, 0.50].forEach((px) => {
+      const pouch = add(new THREE.BoxGeometry(0.22, 0.26, 0.18), 0x382012, 0.012);
+      pouch.position.set(px, 0.64, 0.22); root.add(pouch);
+      const flap = add(new THREE.BoxGeometry(0.24, 0.10, 0.20), 0x24140a, 0.008);
+      flap.position.set(px, 0.73, 0.23); root.add(flap);
+    });
+  }
+  const tabard = add(new THREE.BoxGeometry(0.54, 1.05, 0.14), cCloak, silhouette ? 0 : 0.020, silhouette ? {} : { map: uvClone(texTabard, 1, 1.4) });
+  tabard.position.set(0, 0.12, 0.26); root.add(tabard);
+
+  // 9. Flowing Pleated Emerald BACK Cape (thetaStart=0.42π, length=1.16π -> OPEN IN FRONT so chestplate, chain, belt & tabard show!)
+  const capeGeo = new THREE.CylinderGeometry(0.64, 1.38, 3.05, 22, 6, true, Math.PI * 0.42, Math.PI * 1.16);
+  const capeMat = silhouette ? new THREE.MeshBasicMaterial({ color: 0x050507, side: THREE.DoubleSide }) : toonMat(0xffffff, { side: THREE.DoubleSide, map: uvClone(texCloak, 2, 1) });
+  const cape = new THREE.Mesh(capeGeo, capeMat);
+  cape.position.set(0, 0.88, -0.20); addInkOutline(cape, 0.026, inkCol); root.add(cape);
+  // Subtle front shoulder drape tabs connecting clasps to cape (never hiding chest!)
+  if (!silhouette) {
+    [-1, 1].forEach((side) => {
+      const drape = add(new THREE.BoxGeometry(0.32, 0.65, 0.14), cCloak, 0.014, { map: uvClone(texCloak, 0.5, 0.8) });
+      drape.position.set(side * 0.58, 1.84, 0.24); drape.rotation.z = side * 0.18; root.add(drape);
+    });
+  }
+
+  // 10. Angled Trapezoidal 3-Plate Pauldrons (NOT balloon spheres!) + 11. Twin Embossed Gold Clasps + 12. 7-Link Gold Chain
+  [-1, 1].forEach((side) => {
+    for (let p = 0; p < 3; p++) {
+      const w = 0.56 - p * 0.08;
+      const plate = add(new THREE.BoxGeometry(w, 0.18, 0.58 - p * 0.06), p === 0 ? cCloak : cArmor, silhouette ? 0 : 0.018, (p === 0 && !silhouette) ? { map: uvClone(texCloak, 0.6, 0.5) } : {});
+      plate.position.set(side * (0.76 + p * 0.12), 2.18 - p * 0.15, 0.0);
+      plate.rotation.z = -side * (0.38 + p * 0.14);
+      root.add(plate);
+    }
+    const clasp = add(new THREE.CylinderGeometry(0.15, 0.16, 0.10, 14), cGold, silhouette ? 0 : 0.016);
+    clasp.rotation.x = Math.PI / 2; clasp.position.set(side * 0.44, 2.04, 0.34); root.add(clasp);
+    if (!silhouette) {
+      const gem = add(new THREE.OctahedronGeometry(0.065, 0), 0x8f2020, 0.008);
+      gem.position.set(side * 0.44, 2.04, 0.40); root.add(gem);
+    }
+  });
+  if (!silhouette) {
+    for (let i = -3; i <= 3; i++) {
+      const t = i / 3;
+      const link = add(new THREE.TorusGeometry(0.046, 0.018, 6, 10), cGold, 0.007);
+      link.position.set(t * 0.35, 1.94 - (1 - t * t) * 0.14, 0.38);
+      link.rotation.y = (i % 2) * 0.75; root.add(link);
+    }
+  }
+
+  // 16. Articulated 5-Finger Hand (Wrist Ball, Beveled Palm, Knuckle Guard, 4 Two-Segment Fingers + Opposable Thumb!)
+  function buildHand3D(side) {
+    const hg = new THREE.Group(); hg.position.set(0, -0.70, 0);
+    const hCol = bareHands ? cSkin : cSteel;
+    const jCol = bareHands ? cSkin : cArmor;
+    const wrist = add(new THREE.SphereGeometry(0.108, 8, 8), jCol, silhouette ? 0 : 0.012);
+    hg.add(wrist);
+    const palm = add(new THREE.BoxGeometry(0.24, 0.20, 0.11), hCol, silhouette ? 0 : 0.014);
+    palm.position.set(0, -0.105, 0); hg.add(palm);
+    if (!silhouette && !bareHands) {
+      const kPlate = add(new THREE.BoxGeometry(0.25, 0.055, 0.05), cGold, 0.008);
+      kPlate.position.set(0, -0.175, 0.068); hg.add(kPlate);
+    }
+    const thumbSide = -side; // inner body edge!
+    const fX = [-0.088, -0.029, 0.029, 0.088];
+    const fLen1 = [0.105, 0.120, 0.110, 0.088];
+    const fLen2 = [0.088, 0.098, 0.088, 0.072];
+    const fingers = [];
+    for (let i = 0; i < 4; i++) {
+      const fx = fX[i] * (-thumbSide); // index next to thumb!
+      const p1 = new THREE.Group(); p1.position.set(fx, -0.20, 0);
+      const seg1 = add(new THREE.CylinderGeometry(0.027, 0.023, fLen1[i], 7), hCol, silhouette ? 0 : 0.008);
+      seg1.position.y = -fLen1[i] * 0.5; p1.add(seg1);
+      const p2 = new THREE.Group(); p2.position.set(0, -fLen1[i], 0);
+      const seg2 = add(new THREE.CylinderGeometry(0.023, 0.017, fLen2[i], 7), hCol, silhouette ? 0 : 0.007);
+      seg2.position.y = -fLen2[i] * 0.5; p2.add(seg2);
+      const tip = add(new THREE.SphereGeometry(0.017, 6, 6), hCol, 0);
+      tip.position.y = -fLen2[i]; p2.add(tip);
+      p1.add(p2); hg.add(p1);
+      fingers.push({ p1, p2 });
+    }
+    // Opposable 2-segment thumb
+    const tp1 = new THREE.Group(); tp1.position.set(thumbSide * 0.125, -0.095, -0.015);
+    const tSeg1 = add(new THREE.CylinderGeometry(0.032, 0.026, 0.10, 7), hCol, silhouette ? 0 : 0.008);
+    tSeg1.position.y = -0.05; tp1.add(tSeg1);
+    const tp2 = new THREE.Group(); tp2.position.set(0, -0.10, 0);
+    const tSeg2 = add(new THREE.CylinderGeometry(0.026, 0.020, 0.088, 7), hCol, silhouette ? 0 : 0.007);
+    tSeg2.position.y = -0.044; tp2.add(tSeg2);
+    const tTip = add(new THREE.SphereGeometry(0.020, 6, 6), hCol, 0);
+    tTip.position.y = -0.088; tp2.add(tTip);
+    tp1.add(tp2); hg.add(tp1);
+    return { group: hg, palm, fingers, thumb: { p1: tp1, p2: tp2 }, thumbSide };
+  }
+
+  const arms = {};
+  [-1, 1].forEach((side) => {
+    const sh = new THREE.Group(); sh.position.set(side * 0.90, 2.06, 0);
+    const upper = add(new THREE.CylinderGeometry(0.16, 0.14, 0.72, 10), bareHands ? cSkin : (silhouette ? 0x050507 : 0xffffff), inkT, (silhouette || bareHands) ? {} : { map: uvClone(texChainmail, 1.5, 2) });
+    upper.position.y = -0.34; sh.add(upper);
+
+    const el = new THREE.Group(); el.position.y = -0.70;
+    const vambrace = add(new THREE.CylinderGeometry(0.18, 0.13, 0.72, 10), bareHands ? cSkin : cArmor, inkT);
+    vambrace.position.y = -0.34; el.add(vambrace);
+    if (!silhouette && !bareHands) {
+      const cuff = add(new THREE.CylinderGeometry(0.22, 0.20, 0.12, 10), cSteel, 0.012);
+      cuff.position.y = -0.06; el.add(cuff);
+    }
+    const hand = buildHand3D(side);
+    el.add(hand.group);
+    sh.add(el); root.add(sh);
+    arms[side < 0 ? 'left' : 'right'] = { shoulder: sh, elbow: el, hand };
+  });
+
+  // 17. Chainmail Thighs + 18. Articulated Steel Knee Guards + 19. Armored Boots with Soles
+  const legs = {};
+  [-0.28, 0.28].forEach((lx, i) => {
+    const hip = new THREE.Group(); hip.position.set(lx, 0.62, 0);
+    const thigh = add(new THREE.CylinderGeometry(0.20, 0.16, 0.72, 10), silhouette ? 0x050507 : 0xffffff, inkT, silhouette ? {} : { map: uvClone(texChainmail, 1.5, 2) });
+    thigh.position.y = -0.35; hip.add(thigh);
+    const knee = new THREE.Group(); knee.position.y = -0.72;
+    if (!silhouette) {
+      const poleyn = add(new THREE.OctahedronGeometry(0.16, 0), cSteel, 0.014);
+      poleyn.position.set(0, 0.02, 0.12); knee.add(poleyn);
+    }
+    const shin = add(new THREE.CylinderGeometry(0.17, 0.19, 0.72, 10), cArmor, inkT);
+    shin.position.y = -0.35; knee.add(shin);
+    const boot = add(new THREE.BoxGeometry(0.28, 0.18, 0.44), 0x262b32, silhouette ? 0 : 0.016);
+    boot.position.set(0, -0.72, 0.10); knee.add(boot);
+    hip.add(knee); root.add(hip);
+    legs[i === 0 ? 'left' : 'right'] = { hip, knee };
+  });
+
+  // 20. Faceted Peaked Hood + Carved Brushed-Steel Iron Mask (Cheekbones, Recessed Brows, Flush Grille, Rivets)
+  const headGroup = new THREE.Group(); headGroup.position.set(0, 2.72, 0.04);
+  // Open in FRONT (+Z => SphereGeometry phi=π/2! So cover phi=0.80π..2.20π = back+sides!)
+  const hoodGeo = new THREE.SphereGeometry(0.56, 20, 16, Math.PI * 0.80, Math.PI * 1.40, 0, Math.PI * 0.78);
+  const hoodMat = silhouette ? new THREE.MeshBasicMaterial({ color: 0x050507, side: THREE.DoubleSide }) : toonMat(0xffffff, { side: THREE.DoubleSide, map: uvClone(texCloak, 1.2, 1.2) });
+  const hood = new THREE.Mesh(hoodGeo, hoodMat);
+  hood.scale.set(1.06, 1.20, 1.12); hood.rotation.x = 0.08; addInkOutline(hood, silhouette ? 0.028 : 0.032, inkCol); headGroup.add(hood);
+  // Symmetric sculpted hood front cowl rim framing the faceplate cleanly
+  const cowlRim = add(new THREE.TorusGeometry(0.46, 0.082, 8, 18, Math.PI * 1.24), cCloak, silhouette ? 0 : 0.018, silhouette ? {} : { map: uvClone(texCloak, 1, 0.4) });
+  cowlRim.rotation.z = -Math.PI * 0.12;
+  cowlRim.position.set(0, 0.04, 0.24); cowlRim.scale.set(0.95, 1.14, 0.90); headGroup.add(cowlRim);
+  // Draped peak crest on hood crown (shifted back to avoid z-fighting forehead!)
+  const peak = add(new THREE.ConeGeometry(0.28, 0.42, 4), cCloak, silhouette ? 0 : 0.018, silhouette ? {} : { map: uvClone(texCloak, 0.6, 0.6) });
+  peak.rotation.x = -0.68; peak.position.set(0, 0.56, -0.34); headGroup.add(peak);
+
+  const cavity = new THREE.Mesh(new THREE.SphereGeometry(0.44, 14, 12), new THREE.MeshBasicMaterial({ color: 0x050706 }));
+  cavity.position.set(0, -0.02, 0.04); cavity.scale.set(0.94, 1.05, 0.85); headGroup.add(cavity);
+
+  // Slightly smoother curved steel faceplate (16-sided bevel cylinder)
+  const mask = add(new THREE.CylinderGeometry(0.33, 0.23, 0.72, 16), cSteel, silhouette ? 0 : 0.018);
+  mask.position.set(0, -0.02, 0.28); mask.scale.set(1.04, 1.0, 0.68); headGroup.add(mask);
+  if (!silhouette) {
+    // Sleek tucked cheek bevel planes
+    [-1, 1].forEach((s) => {
+      const cheek = add(new THREE.BoxGeometry(0.11, 0.22, 0.05), cArmor, 0.006);
+      cheek.position.set(s * 0.20, -0.08, 0.43); cheek.rotation.y = s * 0.46; headGroup.add(cheek);
+    });
+  }
+  // Flush fierce angled brow plates (no floating plank gap!)
+  [-1, 1].forEach((s) => {
+    const brow = add(new THREE.BoxGeometry(0.22, 0.068, 0.065), cSteel, silhouette ? 0 : 0.010);
+    brow.position.set(s * 0.12, 0.145, 0.475); brow.rotation.z = s * 0.19; brow.rotation.y = -s * 0.22; headGroup.add(brow);
+  });
+  [-1, 1].forEach((s) => {
+    const ex = s * 0.125;
+    const sock = new THREE.Mesh(new THREE.BoxGeometry(0.155, 0.082, 0.05), new THREE.MeshBasicMaterial({ color: 0x0a0706 }));
+    sock.position.set(ex, 0.068, 0.485); sock.rotation.y = -s * 0.18; sock.rotation.z = s * 0.08; headGroup.add(sock);
+    const eye = new THREE.Mesh(new THREE.BoxGeometry(0.095, 0.036, 0.03), new THREE.MeshBasicMaterial({ color: eyeColor }));
+    eye.position.set(ex, 0.068, 0.506); eye.rotation.y = -s * 0.18; eye.rotation.z = s * 0.08; headGroup.add(eye);
+  });
+  if (!silhouette) {
+    const nose = add(new THREE.BoxGeometry(0.072, 0.22, 0.085), cSteel, 0.008);
+    nose.position.set(0, -0.015, 0.495); headGroup.add(nose);
+    const grilleBox = add(new THREE.BoxGeometry(0.28, 0.165, 0.05), 0x100e0d, 0.008);
+    grilleBox.position.set(0, -0.19, 0.468); headGroup.add(grilleBox);
+    for (let gx = -0.098; gx <= 0.10; gx += 0.049) {
+      const bar = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.145, 0.062), toonMat(0xa4b0bc));
+      bar.position.set(gx, -0.19, 0.474); headGroup.add(bar);
+    }
+    [[-0.24, 0.20], [0.24, 0.20], [-0.25, 0.02], [0.25, 0.02], [-0.19, -0.22], [0.19, -0.22]].forEach(([rx, ry]) => {
+      const rv = new THREE.Mesh(new THREE.SphereGeometry(0.019, 6, 6), toonMat(0x3a424c));
+      rv.position.set(rx, ry, 0.462); headGroup.add(rv);
+    });
+  }
+  root.add(headGroup);
+  return { root, headGroup, arms, legs };
+}
+
+// ============================================================================
+// CALIBRATED 20+ DETAIL CHIBI RIG (ZERO BLOWN-OUT SKIN!)
+// ============================================================================
+function buildChibiRig(mode = 'baby') {
+  const root = new THREE.Group();
+  const isBaby = mode === 'baby';
+  const skinHex = isBaby ? 0xd8a682 : 0xd49f78; // Mid-tone warm peach (renders crisp 3-tone cel!)
+  const body = inkPart(isBaby ? new THREE.SphereGeometry(0.54, 16, 14) : new THREE.CylinderGeometry(0.36, 0.48, 0.94, 16),
+    isBaby ? 0x5c85ad : 0xffffff, 0.032, isBaby ? {} : { map: uvClone(texRomaniTunic, 1.5, 1) });
+  body.position.y = isBaby ? 0.45 : 0.48;
+  if (isBaby) body.scale.set(0.94, 1.12, 0.84);
+  root.add(body);
+
+  if (!isBaby) {
+    const scarf = inkPart(new THREE.TorusGeometry(0.35, 0.10, 8, 14), 0x85241c, 0.02);
+    scarf.rotation.x = Math.PI / 2; scarf.position.y = 0.88; root.add(scarf);
+    const scarfTail = inkPart(new THREE.BoxGeometry(0.14, 0.36, 0.08), 0x85241c, 0.012);
+    scarfTail.position.set(0.16, 0.68, 0.36); scarfTail.rotation.z = -0.18; root.add(scarfTail);
+    [-1, 1].forEach((s) => {
+      const lapel = inkPart(new THREE.BoxGeometry(0.14, 0.36, 0.08), 0x3b2112, 0.010);
+      lapel.position.set(s * 0.15, 0.64, 0.37); lapel.rotation.z = s * 0.15; root.add(lapel);
+    });
+    const belt = inkPart(new THREE.CylinderGeometry(0.44, 0.46, 0.14, 14), 0x28170e, 0.016);
+    belt.position.y = 0.34; root.add(belt);
+    const buckle = inkPart(new THREE.BoxGeometry(0.16, 0.14, 0.08), 0xc99b3d, 0.012);
+    buckle.position.set(0, 0.34, 0.43); root.add(buckle);
+    const satchel = inkPart(new THREE.BoxGeometry(0.20, 0.24, 0.16), 0x422614, 0.012);
+    satchel.position.set(-0.46, 0.24, 0.18); root.add(satchel);
+    [-1, 1].forEach((s) => {
+      const arm = inkPart(new THREE.CylinderGeometry(0.11, 0.09, 0.54, 10), 0x6e3f24, 0.018);
+      arm.position.set(s * 0.45, 0.62, 0.05); arm.rotation.z = s * 0.24; root.add(arm);
+      const cuff = inkPart(new THREE.CylinderGeometry(0.115, 0.115, 0.10, 10), 0xc8bfae, 0.012);
+      cuff.position.set(s * 0.51, 0.42, 0.07); cuff.rotation.z = s * 0.24; root.add(cuff);
+      // Rounded winter mitten with distinct opposable thumb lobe!
+      const mitten = new THREE.Group(); mitten.position.set(s * 0.53, 0.32, 0.08);
+      const mitPalm = inkPart(new THREE.SphereGeometry(0.105, 10, 8), 0x85241c, 0.014);
+      mitPalm.scale.set(0.95, 1.15, 0.78); mitten.add(mitPalm);
+      const mitThumb = inkPart(new THREE.SphereGeometry(0.052, 8, 8), 0x7a1e18, 0.010);
+      mitThumb.position.set(-s * 0.088, 0.02, 0.02); mitThumb.scale.set(0.9, 1.25, 0.85); mitThumb.rotation.z = s * 0.48; mitten.add(mitThumb);
+      root.add(mitten);
+      const boot = inkPart(new THREE.BoxGeometry(0.18, 0.18, 0.28), 0x261710, 0.016);
+      boot.position.set(s * 0.19, 0.09, 0.06); root.add(boot);
+    });
+  } else {
+    const ribbon = inkPart(new THREE.TorusGeometry(0.50, 0.045, 6, 14), 0x35587c, 0.014);
+    ribbon.rotation.x = Math.PI / 2; ribbon.position.y = 0.46; root.add(ribbon);
+  }
+
+  const headR = isBaby ? 0.70 : 0.66;
+  const head = inkPart(new THREE.SphereGeometry(headR, 20, 18), skinHex, 0.036);
+  head.position.set(0, isBaby ? 1.38 : 1.35, 0); root.add(head);
+  [-headR * 0.96, headR * 0.96].forEach((ex) => {
+    const ear = inkPart(new THREE.SphereGeometry(0.15, 12, 10), skinHex, 0.022);
+    ear.position.set(ex, isBaby ? 1.35 : 1.32, 0); root.add(ear);
+  });
+  const hair = inkPart(new THREE.SphereGeometry(headR * 1.03, 18, 14, 0, Math.PI * 2, 0, Math.PI * 0.52), 0x1c110a, 0.032);
+  hair.position.set(0, isBaby ? 1.42 : 1.38, -0.02); hair.rotation.x = -0.18; root.add(hair);
+
+  const brows = [];
+  [-0.23, 0.23].forEach((ex, i) => {
+    const ey = isBaby ? 1.34 : 1.32, ez = headR * 0.93;
+    const eyeRing = new THREE.Mesh(new THREE.SphereGeometry(0.10, 12, 10), new THREE.MeshBasicMaterial({ color: 0x0b0807 }));
+    eyeRing.position.set(ex, ey, ez); eyeRing.scale.set(1, 1, 0.35); root.add(eyeRing);
+    const iris = new THREE.Mesh(new THREE.SphereGeometry(0.068, 10, 8), new THREE.MeshBasicMaterial({ color: 0x5c3818 }));
+    iris.position.set(ex, ey, ez + 0.015); iris.scale.set(1, 1, 0.35); root.add(iris);
+    const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.040, 8, 8), new THREE.MeshBasicMaterial({ color: 0x090706 }));
+    pupil.position.set(ex, ey, ez + 0.024); pupil.scale.set(1, 1, 0.35); root.add(pupil);
+    const g1 = new THREE.Mesh(new THREE.SphereGeometry(0.028, 8, 8), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+    g1.position.set(ex + 0.03, ey + 0.03, ez + 0.038); root.add(g1);
+    const g2 = new THREE.Mesh(new THREE.SphereGeometry(0.014, 6, 6), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+    g2.position.set(ex - 0.03, ey - 0.03, ez + 0.036); root.add(g2);
+
+    const brow = inkPart(new THREE.BoxGeometry(0.22, 0.055, 0.06), 0x1a0e09, 0.01);
+    brow.position.set(ex, ey + 0.16, ez + 0.02); brow.rotation.z = i === 0 ? -0.18 : 0.18;
+    if (isBaby) brow.visible = false;
+    root.add(brow); brows.push(brow);
+  });
+  const nose = new THREE.Mesh(new THREE.SphereGeometry(0.038, 8, 8), new THREE.MeshBasicMaterial({ color: 0xb07c58 }));
+  nose.position.set(0, isBaby ? 1.24 : 1.21, headR * 0.98); root.add(nose);
+  return { root, head, brows };
+}
+
+// ============================================================================
+// PURE 3D-IN-2D SETS (CLONED WORLD-SPACE UVs + 10+ DETAILS PER OBJECT)
+// ============================================================================
+function buildThroneRoom3D() {
+  const g = new THREE.Group();
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(24, 30), toonMat(0xffffff, { map: uvClone(texStoneTiles, 8, 10) }));
+  floor.rotation.x = -Math.PI / 2; floor.position.set(0, -0.78, 2); g.add(floor);
+  const carpet = inkPart(new THREE.BoxGeometry(2.8, 0.04, 22), 0xffffff, 0.018, { map: uvClone(texTabard, 1, 7) });
+  carpet.position.set(0, -0.75, 2); g.add(carpet);
+
+  // Back Gothic masonry wall behind throne
+  const backWall = inkPart(new THREE.BoxGeometry(24, 12, 0.6), 0xffffff, 0.02, { map: uvClone(texStoneMasonry, 6, 3) });
+  backWall.position.set(0, 5.2, -5.5); g.add(backWall);
+
+  // Towering Emerald & Gold Stained-Glass Lancets in back wall
+  [-3.2, 0, 3.2].forEach((wx) => {
+    const glass = inkPart(new THREE.BoxGeometry(1.5, 5.6, 0.14), 0xffffff, 0.022, { map: uvClone(texStainedGlass, 1, 2.5) });
+    glass.position.set(wx, 4.0, -5.12); g.add(glass);
+    const frame = inkPart(new THREE.BoxGeometry(1.78, 5.9, 0.18), 0x1a1e24, 0.02);
+    frame.position.set(wx, 4.0, -5.22); g.add(frame);
+  });
+
+  // Fluted stone pillars + plinths + capitals + hanging banners (both sides)
+  for (let z = -3.0; z <= 9.0; z += 3.2) {
+    [-4.2, 4.2].forEach((px) => {
+      const col = inkPart(new THREE.CylinderGeometry(0.42, 0.48, 8.6, 10), 0xffffff, 0.026, { map: uvClone(texStoneMasonry, 1.5, 3) });
+      col.position.set(px, 3.5, z); g.add(col);
+      const plinth = inkPart(new THREE.BoxGeometry(1.18, 0.55, 1.18), 0x262d36, 0.022);
+      plinth.position.set(px, -0.50, z); g.add(plinth);
+      const cap = inkPart(new THREE.BoxGeometry(1.24, 0.48, 1.24), 0x2c343e, 0.022);
+      cap.position.set(px, 7.6, z); g.add(cap);
+      const banner = inkPart(new THREE.BoxGeometry(0.14, 3.4, 1.0), 0xffffff, 0.018, { map: uvClone(texTabard, 0.8, 1.6) });
+      banner.position.set(px * 0.85, 3.8, z); g.add(banner);
+    });
+  }
+  // 3-Step Dais
+  for (let s = 0; s < 3; s++) {
+    const step = inkPart(new THREE.BoxGeometry(6.8 - s * 0.9, 0.24, 3.6 - s * 0.6), 0xffffff, 0.022, { map: uvClone(texStoneMasonry, 3, 0.4) });
+    step.position.set(0, -0.66 + s * 0.24, -1.6 - s * 0.35); g.add(step);
+  }
+  // Monolithic Sculpted Gothic Steel-and-Gold Throne (multi-tiered spires, velvet inlay, lion finials!)
+  const throne = new THREE.Group(); throne.position.set(0, 0.05, -2.0);
+  const seatBase = inkPart(new THREE.BoxGeometry(2.05, 0.56, 1.48), 0x2a3038, 0.024); seatBase.position.y = 0.55; throne.add(seatBase);
+  const cushion = inkPart(new THREE.BoxGeometry(1.76, 0.16, 1.24), 0x5d171c, 0.014); cushion.position.set(0, 0.87, 0.04); throne.add(cushion);
+  const backOuter = inkPart(new THREE.BoxGeometry(2.15, 3.25, 0.36), 0x252b33, 0.026, { map: uvClone(texStoneMasonry, 1.0, 1.5) });
+  backOuter.position.set(0, 2.05, -0.56); throne.add(backOuter);
+  const backInlay = inkPart(new THREE.BoxGeometry(1.42, 2.65, 0.14), 0x164225, 0.018, { map: uvClone(texTabard, 0.8, 1.4) });
+  backInlay.position.set(0, 2.08, -0.36); throne.add(backInlay);
+  // Side Gothic steel buttresses + 3 Crown Spires
+  [-1.08, 1.08].forEach((bx) => {
+    const butt = inkPart(new THREE.BoxGeometry(0.28, 3.65, 0.48), 0x3b434e, 0.022);
+    butt.position.set(bx, 2.22, -0.52); throne.add(butt);
+    const sp = inkPart(new THREE.ConeGeometry(0.24, 0.95, 4), 0xc49538, 0.016);
+    sp.rotation.y = Math.PI / 4; sp.position.set(bx, 4.48, -0.52); throne.add(sp);
+  });
+  const archTop = inkPart(new THREE.ConeGeometry(0.75, 1.35, 4), 0x3b434e, 0.022);
+  archTop.rotation.y = Math.PI / 4; archTop.position.set(0, 4.25, -0.56); throne.add(archTop);
+  const goldPeak = inkPart(new THREE.ConeGeometry(0.32, 0.82, 4), 0xc49538, 0.016);
+  goldPeak.rotation.y = Math.PI / 4; goldPeak.position.set(0, 4.92, -0.56); throne.add(goldPeak);
+  [-0.96, 0.96].forEach((ax) => {
+    const arm = inkPart(new THREE.BoxGeometry(0.34, 0.88, 1.48), 0x3b434e, 0.022);
+    arm.position.set(ax, 1.06, 0.05); throne.add(arm);
+    const trim = inkPart(new THREE.BoxGeometry(0.38, 0.12, 1.52), 0x1e2228, 0.012);
+    trim.position.set(ax, 1.52, 0.05); throne.add(trim);
+    const finial = inkPart(new THREE.OctahedronGeometry(0.18, 0), 0xc49538, 0.014);
+    finial.position.set(ax, 1.62, 0.72); throne.add(finial);
+  });
+  g.add(throne);
+
+  // Flanking Tall Carved Iron Braziers (projected flames sit directly inside bowls!)
+  [-2.6, 2.6].forEach((bx) => {
+    const base = inkPart(new THREE.CylinderGeometry(0.32, 0.44, 0.24, 8), 0x16191e, 0.022);
+    base.position.set(bx, -0.66, -0.2); g.add(base);
+    const stand = inkPart(new THREE.CylinderGeometry(0.16, 0.22, 1.38, 8), 0x1c2026, 0.022);
+    stand.position.set(bx, 0.12, -0.2); g.add(stand);
+    const bowl = inkPart(new THREE.CylinderGeometry(0.48, 0.24, 0.40, 10), 0x2c323b, 0.022);
+    bowl.position.set(bx, 0.95, -0.2); g.add(bowl);
+    const emberDisc = new THREE.Mesh(new THREE.CircleGeometry(0.40, 10), new THREE.MeshBasicMaterial({ color: 0x38ea78 }));
+    emberDisc.rotation.x = -Math.PI / 2; emberDisc.position.set(bx, 1.15, -0.2); g.add(emberDisc);
+  });
+  return g;
+}
+
+// Stone Furnace & Anvil Forge Set (Cut 2: "you'd forge iron bare-handed")
+function buildForge3D() {
+  const g = new THREE.Group();
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(18, 16), toonMat(0xffffff, { map: uvClone(texStoneTiles, 6, 5) }));
+  floor.rotation.x = -Math.PI / 2; floor.position.set(0, 0, 0); g.add(floor);
+  const wall = inkPart(new THREE.BoxGeometry(18, 9, 0.5), 0xffffff, 0.02, { map: uvClone(texStoneMasonry, 5, 2.5) });
+  wall.position.set(0, 4.5, -3.5); g.add(wall);
+
+  // Stone Hearth Furnace Arch + Chimney Hood + Glowing Molten Coals
+  const leftP = inkPart(new THREE.BoxGeometry(1.1, 3.0, 1.6), 0xffffff, 0.026, { map: uvClone(texStoneMasonry, 0.6, 1.4) });
+  leftP.position.set(-2.6, 1.5, -2.5); g.add(leftP);
+  const rightP = inkPart(new THREE.BoxGeometry(1.1, 3.0, 1.6), 0xffffff, 0.026, { map: uvClone(texStoneMasonry, 0.6, 1.4) });
+  rightP.position.set(-0.2, 1.5, -2.5); g.add(rightP);
+  const hood = inkPart(new THREE.CylinderGeometry(1.1, 2.1, 3.2, 4), 0x222024, 0.026);
+  hood.rotation.y = Math.PI / 4; hood.position.set(-1.4, 4.4, -2.5); g.add(hood);
+  const coals = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.9, 1.1), new THREE.MeshBasicMaterial({ color: 0xff5a08 }));
+  coals.position.set(-1.4, 0.85, -2.6); g.add(coals);
+
+  // Heavy Banded Oak Stump + Forged Gunmetal 3D Iron Anvil + Glowing Molten Mask!
+  const stump = inkPart(new THREE.CylinderGeometry(0.46, 0.54, 0.95, 10), 0xffffff, 0.024, { map: uvClone(texBark, 1.5, 1) });
+  stump.position.set(0.35, 0.47, 0.15); g.add(stump);
+  [0.22, 0.72].forEach((hy) => {
+    const band = inkPart(new THREE.TorusGeometry(0.49, 0.032, 6, 14), 0x1e2228, 0.012);
+    band.rotation.x = Math.PI / 2; band.position.set(0.35, hy, 0.15); g.add(band);
+  });
+  const anvilBase = inkPart(new THREE.BoxGeometry(0.88, 0.24, 0.54), 0x232830, 0.022);
+  anvilBase.position.set(0.35, 1.06, 0.15); g.add(anvilBase);
+  const anvilWaist = inkPart(new THREE.BoxGeometry(0.62, 0.24, 0.36), 0x2f353f, 0.018);
+  anvilWaist.position.set(0.35, 1.24, 0.15); g.add(anvilWaist);
+  const anvilBody = inkPart(new THREE.BoxGeometry(1.18, 0.28, 0.48), 0x454e5a, 0.022);
+  anvilBody.position.set(0.35, 1.44, 0.15); g.add(anvilBody);
+  const horn = inkPart(new THREE.ConeGeometry(0.17, 0.68, 8), 0x4e5866, 0.018);
+  horn.rotation.z = -Math.PI / 2; horn.position.set(1.24, 1.42, 0.15); g.add(horn);
+  const heel = inkPart(new THREE.BoxGeometry(0.34, 0.20, 0.46), 0x3b434e, 0.018);
+  heel.position.set(-0.36, 1.48, 0.15); g.add(heel);
+
+  // Sculpted Red-Hot Glowing Doom Mask Blank sitting flat on Anvil face!
+  const maskBlank = new THREE.Group(); maskBlank.position.set(0.35, 1.62, 0.15);
+  const mPlate = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.17, 0.09, 8), new THREE.MeshBasicMaterial({ color: 0xff8218 }));
+  mPlate.scale.set(1.15, 1.0, 1.45); maskBlank.add(mPlate);
+  const mCore = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.11, 0.11, 8), new THREE.MeshBasicMaterial({ color: 0xffdc64 }));
+  mCore.scale.set(1.0, 1.0, 1.25); maskBlank.add(mCore);
+  g.add(maskBlank);
+
+  // Forged Iron Tongs & Water Quench Trough
+  const trough = inkPart(new THREE.BoxGeometry(1.4, 0.65, 0.8), 0xffffff, 0.02, { map: uvClone(texWoodPlanks, 1, 0.6) });
+  trough.position.set(2.4, 0.32, -1.2); g.add(trough);
+  const water = new THREE.Mesh(new THREE.PlaneGeometry(1.24, 0.64), new THREE.MeshBasicMaterial({ color: 0x285675 }));
+  water.rotation.x = -Math.PI / 2; water.position.set(2.4, 0.66, -1.2); g.add(water);
+  return g;
+}
+
+// Detailed Forged Blacksmith Cross-Peen Hammer Prop attached to Doom's right hand
+function buildHammer3D() {
+  const hg = new THREE.Group();
+  const handle = inkPart(new THREE.CylinderGeometry(0.036, 0.048, 1.08, 8), 0x4f2e18, 0.014);
+  handle.position.y = -0.34; hg.add(handle);
+  const grip = inkPart(new THREE.CylinderGeometry(0.052, 0.054, 0.24, 8), 0x1e130c, 0.010);
+  grip.position.y = 0.06; hg.add(grip);
+  const head = inkPart(new THREE.BoxGeometry(0.24, 0.22, 0.44), 0x3b434f, 0.018);
+  head.position.y = -0.84; hg.add(head);
+  const face = inkPart(new THREE.CylinderGeometry(0.11, 0.13, 0.12, 8), 0x6c7785, 0.012);
+  face.rotation.x = Math.PI / 2; face.position.set(0, -0.84, 0.26); hg.add(face);
+  const peen = inkPart(new THREE.ConeGeometry(0.12, 0.20, 4), 0x333a44, 0.012);
+  peen.rotation.x = -Math.PI / 2; peen.rotation.y = Math.PI / 4; peen.position.set(0, -0.84, -0.30); hg.add(peen);
+  return hg;
+}
+
+// Floating Open Leather Grimoire for Cut 3 & Cut 19
+function buildGrimoire3D() {
+  const gg = new THREE.Group();
+  const spine = inkPart(new THREE.BoxGeometry(0.14, 0.08, 0.78), 0x3b1e10, 0.016);
+  gg.add(spine);
+  [-1, 1].forEach((s) => {
+    const cover = inkPart(new THREE.BoxGeometry(0.54, 0.06, 0.80), 0x4d2614, 0.016);
+    cover.position.set(s * 0.29, 0.06, 0); cover.rotation.z = s * 0.28; gg.add(cover);
+    const page = new THREE.Mesh(new THREE.PlaneGeometry(0.48, 0.70), new THREE.MeshBasicMaterial({ map: texGrimoirePage, side: THREE.DoubleSide }));
+    page.rotation.x = -Math.PI / 2; page.rotation.y = -s * 0.28;
+    page.position.set(s * 0.29, 0.11, 0); gg.add(page);
+  });
+  return gg;
+}
+
+// Burning Medieval City Skyline for Cut 8 ("Empires would burn.")
+function buildBurningCity3D() {
+  const g = new THREE.Group();
+  const parapet = inkPart(new THREE.BoxGeometry(16, 0.30, 0.65), 0xffffff, 0.026, { map: uvClone(texStoneMasonry, 6, 0.3) });
+  parapet.position.set(0, 0.35, 1.4); g.add(parapet);
+  // Battlement merlons along parapet
+  for (let x = -6; x <= 6; x += 2.2) {
+    const merlon = inkPart(new THREE.BoxGeometry(0.95, 0.65, 0.52), 0xffffff, 0.022, { map: uvClone(texStoneMasonry, 0.5, 0.4) });
+    merlon.position.set(x, 0.80, 1.4); g.add(merlon);
+  }
+  const deck = new THREE.Mesh(new THREE.PlaneGeometry(16, 4.5), toonMat(0xffffff, { map: uvClone(texStoneTiles, 6, 2) }));
+  deck.rotation.x = -Math.PI / 2; deck.position.set(0, 0.20, 3.3); g.add(deck);
+
+  // 9 Layered Multi-Spire Medieval Towers with Shingled Roofs & Glowing Burning Windows!
+  [[-6.8, -8.5, 1.9, 5.2], [-4.6, -7.8, 1.8, 6.4], [-2.5, -9.8, 2.0, 5.8],
+   [-0.3, -8.6, 2.2, 7.6], [1.9, -10.2, 1.8, 6.0], [3.9, -8.0, 2.0, 6.8],
+   [6.0, -9.2, 1.9, 5.4], [-1.2, -12.2, 2.4, 8.8], [2.8, -12.5, 2.2, 8.2]].forEach(([x, z, w, h], ti) => {
+    const b = inkPart(new THREE.BoxGeometry(w, h, w), 0xffffff, 0.028, { map: uvClone(texStoneMasonry, 1, Math.max(1, Math.round(h / 2.2))) });
+    b.position.set(x, h / 2 - 3.6, z); g.add(b);
+    // Shingled overhanging roof + spire tip
+    const roof = inkPart(new THREE.ConeGeometry(w * 0.84, 2.1, 4), 0xffffff, 0.024, { map: uvClone(texShingles, 1.8, 1.5) });
+    roof.rotation.y = Math.PI / 4; roof.position.set(x, h - 2.6, z); g.add(roof);
+    // Burning arched windows
+    const winCol = ti % 2 === 0 ? 0xff7b1a : 0xffbd42;
+    [-0.35, 0.35].forEach((wx) => {
+      const win = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.56, 0.08), new THREE.MeshBasicMaterial({ color: winCol }));
+      win.position.set(x + wx, h - 4.4, z + w / 2 + 0.05); g.add(win);
+    });
+    const lowWin = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.58, 0.08), new THREE.MeshBasicMaterial({ color: 0xff5a12 }));
+    lowWin.position.set(x, h - 5.6, z + w / 2 + 0.05); g.add(lowWin);
+  });
+  return g;
+}
+
+// Detailed 3D Zefiro Caravan Interior (Cut 11-15: 0px blur, 15+ props!)
+function buildCaravan3D() {
+  const g = new THREE.Group();
+  const backWall = inkPart(new THREE.BoxGeometry(14, 7.5, 0.2), 0xffffff, 0.02, { map: uvClone(texWoodPlanks, 4, 2.2) });
+  backWall.position.set(0, 2.2, -3.5); g.add(backWall);
+  for (let x = -4; x <= 4; x += 2.0) {
+    const rib = inkPart(new THREE.BoxGeometry(0.24, 7.5, 0.32), 0x361e10, 0.018);
+    rib.position.set(x, 2.2, -3.32); g.add(rib);
+  }
+  const tapestry = inkPart(new THREE.BoxGeometry(2.5, 2.1, 0.10), 0xffffff, 0.018, { map: uvClone(texTabard, 1, 1) });
+  tapestry.position.set(2.5, 2.35, -3.28); g.add(tapestry);
+  // Shuttered left window with frosted moonlight & cross muntins
+  const winFrame = inkPart(new THREE.BoxGeometry(2.0, 2.2, 0.26), 0x361e10, 0.024);
+  winFrame.position.set(-2.5, 2.4, -3.28); g.add(winFrame);
+  const skyPane = new THREE.Mesh(new THREE.PlaneGeometry(1.6, 1.8), new THREE.MeshBasicMaterial({ color: 0x1d3454 }));
+  skyPane.position.set(-2.5, 2.4, -3.14); g.add(skyPane);
+  const wV = inkPart(new THREE.BoxGeometry(0.10, 1.85, 0.08), 0x2a160b, 0.010); wV.position.set(-2.5, 2.4, -3.09); g.add(wV);
+  const wH = inkPart(new THREE.BoxGeometry(1.65, 0.10, 0.08), 0x2a160b, 0.010); wH.position.set(-2.5, 2.4, -3.09); g.add(wH);
+  // Subtle frost moon reflection streak on glass
+  const wStreak = new THREE.Mesh(new THREE.PlaneGeometry(0.28, 1.45), new THREE.MeshBasicMaterial({ color: 0x7cb0e0, transparent: true, opacity: 0.22 }));
+  wStreak.position.set(-2.85, 2.45, -3.11); wStreak.rotation.z = -0.35; g.add(wStreak);
+  // Hanging copper pots & oil lantern (higher & tucked cleanly inside beams)
+  const pot1 = inkPart(new THREE.CylinderGeometry(0.22, 0.18, 0.26, 10), 0x9e582e, 0.016);
+  pot1.position.set(0.95, 2.75, -2.9); g.add(pot1);
+  const lantern = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.09, 0.24, 8), new THREE.MeshBasicMaterial({ color: 0xffd070 }));
+  lantern.position.set(-0.7, 2.72, -2.6); g.add(lantern);
+  // Carved Wooden Cradle in foreground + soft woven quilt edge
+  const topRail = inkPart(new THREE.BoxGeometry(3.2, 0.16, 0.16), 0xffffff, 0.022, { map: uvClone(texWoodPlanks, 2, 0.2) });
+  topRail.position.set(0, 0.78, 0.95); g.add(topRail);
+  [-1.55, 1.55].forEach((px) => {
+    const post = inkPart(new THREE.BoxGeometry(0.22, 1.48, 0.22), 0x3f2212, 0.020);
+    post.position.set(px, 0.15, 0.95); g.add(post);
+  });
+  for (let x = -1.25; x <= 1.3; x += 0.35) {
+    const bar = inkPart(new THREE.CylinderGeometry(0.045, 0.045, 1.35, 8), 0x5c361e, 0.014);
+    bar.position.set(x, 0.08, 0.95); g.add(bar);
+  }
+  const quilt = inkPart(new THREE.BoxGeometry(2.6, 0.24, 0.9), 0xffffff, 0.016, { map: uvClone(texShawl, 1.5, 0.6) });
+  quilt.position.set(0, -0.18, 0.35); g.add(quilt);
+  // Cynthia's Occult Heirloom Trunk tucked cleanly on right back side (no mint diamond in screen corner!)
+  const chest = inkPart(new THREE.BoxGeometry(1.18, 0.70, 0.74), 0xffffff, 0.022, { map: uvClone(texWoodPlanks, 1, 0.6) });
+  chest.position.set(2.35, 0.15, -2.15); chest.rotation.y = -0.35; g.add(chest);
+  return g;
+}
+
+// Upgraded 3D Zefiro Camp (Organic curved snow road, scalloped pine snow tiers, ornate vardos + contact shadows!)
+function buildCampProps3D() {
+  const g = new THREE.Group();
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(34, 28), toonMat(0xffffff, { map: uvClone(texCarpathianRoad, 1.0, 1.0) }));
+  ground.rotation.x = -Math.PI / 2; ground.position.set(0, 0, -4); g.add(ground);
+  // Reflective rainwater puddle
+  const puddle = new THREE.Mesh(new THREE.CircleGeometry(0.95, 16), new THREE.MeshBasicMaterial({ color: 0x3b506b, transparent: true, opacity: 0.58 }));
+  puddle.rotation.x = -Math.PI / 2; puddle.position.set(0.3, 0.015, -1.6); g.add(puddle);
+  // Ground contact shadow beneath Chibi Victor
+  addContactShadow(g, 0, 0, 0, 0.68, 0.45);
+
+  // Asymmetric Jagged Multi-Cluster Pines with Contoured Snow Caps (NO flat rectangular strips!)
+  [[-6.5, -5.5, 1.1], [-5.2, -7.2, 1.3], [-3.8, -8.8, 1.2], [-2.0, -9.5, 1.0],
+   [2.2, -9.2, 1.1], [4.0, -8.5, 1.3], [5.5, -7.0, 1.2], [6.8, -5.2, 1.1],
+   [-7.6, -3.4, 1.0], [7.6, -3.4, 1.0], [-0.4, -10.8, 1.15], [1.0, -10.5, 1.0]].forEach(([tx, tz, sc], idx) => {
+    const tree = new THREE.Group(); tree.position.set(tx, 0, tz); tree.scale.setScalar(sc);
+    const trunk = inkPart(new THREE.CylinderGeometry(0.15, 0.27, 1.55, 8), 0xffffff, 0.02, { map: uvClone(texBark, 1, 1.2) });
+    trunk.position.y = 0.77; tree.add(trunk);
+    for (let t = 0; t < 4; t++) {
+      const r = 1.25 - t * 0.22;
+      const cluster = inkPart(new THREE.ConeGeometry(r, 1.38, 7), 0xffffff, 0.024, { map: uvClone(texPine, 1.4, 1) });
+      const oy = 1.42 + t * 0.76, ox = Math.sin(idx + t) * 0.12, oz = Math.cos(idx + t) * 0.08;
+      cluster.position.set(ox, oy, oz);
+      cluster.rotation.set(Math.sin(t * 2) * 0.06, t * 0.7 + idx, Math.cos(t) * 0.05);
+      tree.add(cluster);
+      // Organic contoured snow cap seated directly atop each pine tier cone!
+      const snowCap = inkPart(new THREE.ConeGeometry(r * 0.72, 0.56, 7), 0xb8c8dc, 0.010);
+      snowCap.position.set(ox, oy + 0.44, oz);
+      snowCap.rotation.copy(cluster.rotation);
+      tree.add(snowCap);
+    }
+    addContactShadow(g, tx, 0, tz, 1.25 * sc, 0.85 * sc);
+    g.add(tree);
+  });
+
+  // Bow-Top Vardos with Shingled Roofs + Gold Arch Bargeboards + Uneven Scalloped Snowdrifts + Wide Spoked Wheels!
+  [[-3.6, -3.8, 0.42], [3.7, -4.0, -0.42]].forEach(([wx, wz, rotY]) => {
+    const vardo = new THREE.Group(); vardo.position.set(wx, 0.95, wz); vardo.rotation.y = rotY;
+    addContactShadow(g, wx, 0, wz, 2.25, 2.65);
+    const body = inkPart(new THREE.BoxGeometry(2.3, 1.55, 3.4), 0xffffff, 0.030, { map: uvClone(texWoodPlanks, 1.5, 1.0) });
+    vardo.add(body);
+    [[-1.12, 1.66], [1.12, 1.66], [-1.12, -1.66], [1.12, -1.66]].forEach(([cx, cz]) => {
+      const post = inkPart(new THREE.BoxGeometry(0.16, 1.6, 0.16), 0x351c0e, 0.018);
+      post.position.set(cx, 0, cz); vardo.add(post);
+    });
+    const trim = inkPart(new THREE.BoxGeometry(2.48, 0.16, 3.60), 0x7a2018, 0.018);
+    trim.position.y = 0.78; vardo.add(trim);
+
+    // Dark Shingled Barrel Roof (world-space UVs!) + Carved Gold Arch Bargeboards + Contoured Snowdrift Ridge
+    const roof = inkPart(new THREE.CylinderGeometry(1.28, 1.28, 3.75, 16, 1, false, 0, Math.PI), 0xffffff, 0.028, { map: uvClone(texShingles, 2.4, 2.0) });
+    roof.rotation.z = Math.PI / 2; roof.rotation.y = Math.PI / 2; roof.position.y = 0.78; vardo.add(roof);
+    [-1.88, 1.88].forEach((az) => {
+      const arch = inkPart(new THREE.TorusGeometry(1.28, 0.075, 6, 16, Math.PI), 0xc49538, 0.014);
+      arch.position.set(0, 0.78, az); vardo.add(arch);
+    });
+    // Contoured rounded snowdrifts along top ridge (no rectangular blocks!)
+    [[-0.08, 1.98, -0.9, 0.85], [0.10, 2.01, 0.0, 1.05], [-0.06, 1.97, 0.9, 0.78]].forEach(([dx, dy, dz, sr]) => {
+      const drift = inkPart(new THREE.SphereGeometry(sr * 0.72, 10, 8), 0xb8c8dc, 0.012);
+      drift.scale.set(1.25, 0.28, 1.15); drift.position.set(dx, dy, dz); vardo.add(drift);
+    });
+    const chim = inkPart(new THREE.CylinderGeometry(0.10, 0.12, 0.85, 8), 0x22252a, 0.018);
+    chim.position.set(0.65, 2.08, 0.85); vardo.add(chim);
+    const chimCap = inkPart(new THREE.ConeGeometry(0.20, 0.16, 8), 0x22252a, 0.014);
+    chimCap.position.set(0.65, 2.55, 0.85); vardo.add(chimCap);
+
+    // Door + Hinges + Keyhole + Brass Lever Handle + Cross-Barred Window + Lantern
+    const door = inkPart(new THREE.BoxGeometry(0.86, 1.20, 0.12), 0xffffff, 0.022, { map: uvClone(texWoodPlanks, 0.6, 0.9) });
+    door.position.set(0, -0.06, 1.74); vardo.add(door);
+    [-0.36, 0.25].forEach((hy) => {
+      const hinge = inkPart(new THREE.BoxGeometry(0.28, 0.08, 0.06), 0x16181c, 0.012);
+      hinge.position.set(-0.28, hy, 1.81); vardo.add(hinge);
+    });
+    const lockPlate = inkPart(new THREE.BoxGeometry(0.09, 0.22, 0.05), 0x16181c, 0.010);
+    lockPlate.position.set(0.28, -0.14, 1.81); vardo.add(lockPlate);
+    const handle = inkPart(new THREE.BoxGeometry(0.16, 0.06, 0.08), 0xd4a442, 0.014);
+    handle.position.set(0.24, -0.10, 1.85); vardo.add(handle);
+
+    const win = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.46, 0.10), new THREE.MeshBasicMaterial({ color: 0xf0ad4e }));
+    win.position.set(0, 0.22, 1.79); vardo.add(win);
+    const mv = inkPart(new THREE.BoxGeometry(0.06, 0.48, 0.06), 0x2b170c, 0.010); mv.position.set(0, 0.22, 1.84); vardo.add(mv);
+    const mh = inkPart(new THREE.BoxGeometry(0.48, 0.06, 0.06), 0x2b170c, 0.010); mh.position.set(0, 0.22, 1.84); vardo.add(mh);
+
+    const lamp = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.09, 0.22, 8), new THREE.MeshBasicMaterial({ color: 0xf5be60 }));
+    lamp.position.set(0.68, 0.45, 1.96); vardo.add(lamp);
+    const lCap = inkPart(new THREE.ConeGeometry(0.16, 0.12, 8), 0x1c1e22, 0.012); lCap.position.set(0.68, 0.60, 1.96); vardo.add(lCap);
+
+    // Porch + Balusters + Rail + Woven Plaid Shawl + 3-Step Stairs
+    const porch = inkPart(new THREE.BoxGeometry(2.15, 0.14, 0.78), 0xffffff, 0.020, { map: uvClone(texWoodPlanks, 1.5, 0.4) });
+    porch.position.set(0, -0.68, 2.04); vardo.add(porch);
+    [-0.95, -0.58, 0.58, 0.95].forEach((bx) => {
+      const bal = inkPart(new THREE.CylinderGeometry(0.05, 0.05, 0.55, 6), 0x452514, 0.012);
+      bal.position.set(bx, -0.35, 2.36); vardo.add(bal);
+    });
+    const rail = inkPart(new THREE.BoxGeometry(0.55, 0.07, 0.09), 0x351c0e, 0.012);
+    [-0.76, 0.76].forEach((rx) => { const r = rail.clone(); r.position.set(rx, -0.06, 2.36); vardo.add(r); });
+    const shawl = inkPart(new THREE.BoxGeometry(0.36, 0.40, 0.09), 0xffffff, 0.014, { map: uvClone(texShawl, 1, 1) });
+    shawl.position.set(-0.76, -0.22, 2.40); shawl.rotation.z = 0.05; vardo.add(shawl);
+    for (let s = 0; s < 3; s++) {
+      const step = inkPart(new THREE.BoxGeometry(0.95, 0.10, 0.28), 0xffffff, 0.018, { map: uvClone(texWoodPlanks, 0.8, 0.2) });
+      step.position.set(0, -0.78 - s * 0.14, 2.40 + s * 0.24); vardo.add(step);
+    }
+
+    // Wider visibly protruding 8-Spoke Iron-Rimmed Vardo Wheels!
+    [-1.40, 1.40].forEach((sx) => [-0.95, 0.95].forEach((sz) => {
+      const wg = new THREE.Group(); wg.position.set(sx, -0.42, sz);
+      const rim = inkPart(new THREE.TorusGeometry(0.58, 0.085, 6, 16), 0x2a1a10, 0.018); rim.rotation.y = Math.PI / 2; wg.add(rim);
+      const hub = inkPart(new THREE.CylinderGeometry(0.12, 0.12, 0.22, 8), 0x22242a, 0.014); hub.rotation.z = Math.PI / 2; wg.add(hub);
+      for (let sp = 0; sp < 4; sp++) {
+        const spoke = inkPart(new THREE.CylinderGeometry(0.036, 0.036, 1.08, 6), 0x4d2c19, 0.010);
+        spoke.rotation.x = (sp * Math.PI) / 4; wg.add(spoke);
+      }
+      vardo.add(wg);
+    }));
+    g.add(vardo);
+  });
+
+  // Canvas Tent + Stakes + Crate + Contact Shadow
+  const tent = new THREE.Group(); tent.position.set(-2.2, 0, -6.2); tent.rotation.y = 0.28;
+  const tentBody = inkPart(new THREE.CylinderGeometry(0.05, 1.45, 2.2, 3), 0xffffff, 0.026, { map: uvClone(texTent, 1.5, 1) });
+  tentBody.rotation.y = Math.PI / 6; tentBody.scale.set(1.2, 1.0, 1.5); tentBody.position.y = 0.95; tent.add(tentBody);
+  const ridge = inkPart(new THREE.CylinderGeometry(0.05, 0.05, 2.8, 6), 0x4a2c18, 0.016);
+  ridge.rotation.x = Math.PI / 2; ridge.position.set(0, 1.85, 0); tent.add(ridge);
+  const crate = inkPart(new THREE.BoxGeometry(0.65, 0.50, 0.65), 0xffffff, 0.018, { map: uvClone(texWoodPlanks, 0.6, 0.6) });
+  crate.position.set(1.25, 0.25, 0.85); tent.add(crate);
+  addContactShadow(g, -2.2, 0, -6.2, 1.8, 1.6);
+  g.add(tent);
+
+  // Hooped Staved Barrels + Bung + Braided Rope + Contact Shadows
+  [[1.8, -2.5], [2.45, -2.85]].forEach(([bx, bz]) => {
+    const bg = new THREE.Group(); bg.position.set(bx, 0, bz);
+    addContactShadow(g, bx, 0, bz, 0.52, 0.52);
+    const barrel = inkPart(new THREE.CylinderGeometry(0.36, 0.34, 0.88, 14), 0xffffff, 0.022, { map: uvClone(texBarrel, 1.5, 1) });
+    barrel.position.y = 0.44; bg.add(barrel);
+    [0.14, 0.44, 0.74].forEach((hy) => {
+      const hoop = inkPart(new THREE.TorusGeometry(0.37, 0.032, 6, 14), 0x22242a, 0.012);
+      hoop.rotation.x = Math.PI / 2; hoop.position.y = hy; bg.add(hoop);
+    });
+    g.add(bg);
+  });
+  // Braided coiled rope once beside front barrel
+  const rope = inkPart(new THREE.TorusGeometry(0.24, 0.055, 6, 14), 0xffffff, 0.014, { map: uvClone(texRope, 3, 1) });
+  rope.rotation.x = Math.PI / 2; rope.position.set(1.32, 0.06, -2.22); g.add(rope);
+
+  // 8-Stone Hearth Ring + Lashed Tripod + Hanging Pot + Logs + Stump & Axe
+  const fx = -1.65, fz = -2.2;
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2;
+    const st = inkPart(new THREE.DodecahedronGeometry(0.14, 0), 0x454a54, 0.012);
+    st.position.set(fx + Math.cos(a) * 0.45, 0.08, fz + Math.sin(a) * 0.45); g.add(st);
+  }
+  [[-0.38, 0.38], [0.38, 0.38], [0, -0.44]].forEach(([ox, oz]) => {
+    const pole = inkPart(new THREE.CylinderGeometry(0.04, 0.055, 1.65, 6), 0x3b2416, 0.015);
+    pole.position.set(fx + ox * 0.5, 0.76, fz + oz * 0.5); pole.rotation.z = ox * 0.55; pole.rotation.x = -oz * 0.55; g.add(pole);
+  });
+  const pot = inkPart(new THREE.SphereGeometry(0.28, 12, 10), 0x1a1c22, 0.022);
+  pot.position.set(fx, 0.76, fz); g.add(pot);
+  [[-0.24, 0.1], [0.22, -0.1], [0, 0.22], [-0.1, -0.22]].forEach(([lx, lz], i) => {
+    const log = inkPart(new THREE.CylinderGeometry(0.085, 0.10, 0.68, 8), 0x422614, 0.014);
+    log.rotation.z = Math.PI / 2 - 0.3 + i * 0.25; log.rotation.y = i * 1.1; log.position.set(fx + lx, 0.10, fz + lz); g.add(log);
+  });
+  const stump = inkPart(new THREE.CylinderGeometry(0.22, 0.26, 0.42, 10), 0x52301a, 0.018);
+  stump.position.set(fx - 0.78, 0.21, fz + 0.15); g.add(stump);
+  const axe = inkPart(new THREE.BoxGeometry(0.22, 0.14, 0.05), 0x7b8590, 0.012);
+  axe.position.set(fx - 0.78, 0.48, fz + 0.15); axe.rotation.z = 0.4; g.add(axe);
+  return g;
+}
+
+// Tier-3 Silhouettes: Armored Soldier Army (Cut 4), Royal Kneeling Kings (Cut 7), Colossal God (Cut 5)
+function buildSoldierCrowd() {
+  const g = new THREE.Group();
+  const rng = mulberry32(99);
+  for (let i = 0; i < 24; i++) {
+    const sg = new THREE.Group();
+    const row = i % 3;
+    const x = (rng() - 0.5) * (8.5 + row * 2.5), z = -2.0 - row * 2.2 - rng() * 1.4;
+    sg.position.set(x, 0, z);
+    addContactShadow(sg, 0, 0, 0, 0.42, 0.30);
+    const torso = addInkOutline(new THREE.Mesh(new THREE.CylinderGeometry(0.19, 0.25, 1.05, 8), new THREE.MeshBasicMaterial({ color: 0x07080c })), 0.02, 0xff9b48);
+    torso.position.y = 0.52; sg.add(torso);
+    const cape = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.72, 0.12), new THREE.MeshBasicMaterial({ color: i % 2 ? 0x3b1214 : 0x161c26 }));
+    cape.position.set(0, 0.62, -0.16); sg.add(cape);
+    const shield = addInkOutline(new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.52, 0.08), new THREE.MeshBasicMaterial({ color: 0x1c222b })), 0.015, 0xffa855);
+    shield.position.set(-0.22, 0.58, 0.18); sg.add(shield);
+    const helm = addInkOutline(new THREE.Mesh(new THREE.SphereGeometry(0.16, 8, 8), new THREE.MeshBasicMaterial({ color: 0x07080c })), 0.018, 0xffa855);
+    helm.position.y = 1.24; sg.add(helm);
+    const crest = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.22, 0.24), new THREE.MeshBasicMaterial({ color: 0x992620 }));
+    crest.position.set(0, 1.42, 0); sg.add(crest);
+    const spear = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.022, 2.35, 5), new THREE.MeshBasicMaterial({ color: 0x2a2f38 }));
+    spear.position.set(0.28, 1.18, 0.06); spear.rotation.z = -0.14; sg.add(spear);
+    const tip = new THREE.Mesh(new THREE.ConeGeometry(0.06, 0.26, 4), new THREE.MeshBasicMaterial({ color: 0x9aa6b4 }));
+    tip.position.set(0.44, 2.32, 0.06); tip.rotation.z = -0.14; sg.add(tip);
+    g.add(sg);
+  }
+  return g;
+}
+
+function buildKneelingKings() {
+  const g = new THREE.Group();
+  const cloakCols = [0x68181c, 0x1c3258, 0x452052, 0x1c4a32, 0x5c2e14, 0x28344c];
+  [[-2.5, 0.6], [-2.1, 2.5], [-2.6, 4.4], [2.5, 0.6], [2.1, 2.5], [2.6, 4.4]].forEach(([kx, kz], idx) => {
+    const kg = new THREE.Group(); kg.position.set(kx, -0.78, kz);
+    kg.rotation.y = kx < 0 ? Math.PI * 0.72 : -Math.PI * 0.72; // facing throne!
+    addContactShadow(kg, 0, 0, 0, 0.72, 0.65);
+    // Draped royal velvet cape + ermine white fur shoulder mantle
+    const cloak = inkPart(new THREE.CylinderGeometry(0.28, 0.56, 0.92, 10), cloakCols[idx], 0.022);
+    cloak.position.set(0, 0.52, -0.10); cloak.rotation.x = 0.48; kg.add(cloak);
+    const ermine = inkPart(new THREE.TorusGeometry(0.32, 0.10, 6, 12), 0xd4cfc4, 0.014);
+    ermine.rotation.x = Math.PI / 2 + 0.48; ermine.position.set(0, 0.90, 0.12); kg.add(ermine);
+    // Bowed head + toothed golden crown
+    const head = inkPart(new THREE.SphereGeometry(0.20, 10, 8), 0xc89874, 0.018);
+    head.position.set(0, 1.08, 0.30); kg.add(head);
+    const crownBand = inkPart(new THREE.CylinderGeometry(0.21, 0.18, 0.12, 8), 0xc99b3d, 0.012);
+    crownBand.position.set(0, 1.25, 0.34); crownBand.rotation.x = 0.45; kg.add(crownBand);
+    for (let pt = 0; pt < 6; pt++) {
+      const a = (pt / 6) * Math.PI * 2;
+      const spike = inkPart(new THREE.ConeGeometry(0.055, 0.15, 4), 0xe6b850, 0.008);
+      spike.position.set(Math.cos(a) * 0.16, 1.35, 0.36 + Math.sin(a) * 0.16);
+      spike.rotation.x = 0.45; kg.add(spike);
+    }
+    // Bent kneeling leg
+    const knee = inkPart(new THREE.BoxGeometry(0.26, 0.24, 0.52), 0x1c2028, 0.014);
+    knee.position.set(0.14, 0.12, -0.25); kg.add(knee);
+    g.add(kg);
+  });
+  return g;
+}
+
+function buildColossalGod() {
+  const g = new THREE.Group();
+  const baseZ = -11.5;
+  // Towering colossal armored shoulders & ribcage
+  const chest = addInkOutline(new THREE.Mesh(new THREE.CylinderGeometry(3.6, 1.7, 9.2, 8), new THREE.MeshBasicMaterial({ color: 0x0b0812 })), 0.08, 0xff7a22);
+  chest.position.set(0, 5.2, baseZ); g.add(chest);
+  [-4.2, 4.2].forEach((px, i) => {
+    const pauldron = addInkOutline(new THREE.Mesh(new THREE.BoxGeometry(3.2, 1.4, 2.6), new THREE.MeshBasicMaterial({ color: 0x0b0812 })), 0.07, 0xff9a38);
+    pauldron.position.set(px, 8.8, baseZ); pauldron.rotation.z = i === 0 ? 0.38 : -0.38; g.add(pauldron);
+    const arm = addInkOutline(new THREE.Mesh(new THREE.CylinderGeometry(0.85, 0.65, 5.5, 8), new THREE.MeshBasicMaterial({ color: 0x0b0812 })), 0.06, 0x46e882);
+    arm.position.set(px * 1.18, 5.8, baseZ + 0.8); arm.rotation.z = i === 0 ? -0.22 : 0.22; g.add(arm);
+  });
+  // Celestial halo ring crown behind head
+  const halo = new THREE.Mesh(new THREE.TorusGeometry(3.6, 0.18, 6, 32), new THREE.MeshBasicMaterial({ color: 0xffb848 }));
+  halo.position.set(0, 11.4, baseZ - 1.2); g.add(halo);
+  const head = addInkOutline(new THREE.Mesh(new THREE.OctahedronGeometry(1.65, 0), new THREE.MeshBasicMaterial({ color: 0x0b0812 })), 0.07, 0xff7a22);
+  head.position.set(0, 11.2, baseZ + 0.3); g.add(head);
+  [-0.58, 0.58].forEach((ex) => {
+    const eye = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.18, 0.12), new THREE.MeshBasicMaterial({ color: 0xffe078 }));
+    eye.position.set(ex, 11.35, baseZ + 1.85); g.add(eye);
+  });
+  // Jagged glowing emerald impact cracks erupting across god's chest!
+  [[-0.8, 5.8, -0.45, 3.2], [0.9, 6.2, 0.38, 2.8], [0.0, 5.2, 0.12, 3.8], [-1.4, 4.4, 0.65, 2.2]].forEach(([cx, cy, rz, ch]) => {
+    const crack = new THREE.Mesh(new THREE.BoxGeometry(0.22, ch, 0.12), new THREE.MeshBasicMaterial({ color: 0x6bffa0 }));
+    crack.position.set(cx, cy, baseZ + 2.85); crack.rotation.z = rz; g.add(crack);
+  });
+  return g;
+}
+
+function buildObeliskProps3D() {
+  const g = new THREE.Group();
+  [[-3.0, -2.5], [3.0, -2.5]].forEach(([ox, oz]) => {
+    const ob = inkPart(new THREE.BoxGeometry(0.95, 5.2, 0.95), 0x161a22, 0.032, { map: uvClone(texStoneMasonry, 0.6, 2.2) });
+    ob.position.set(ox, 2.1, oz); g.add(ob);
+    const crown = inkPart(new THREE.ConeGeometry(0.68, 0.95, 4), 0x1c202a, 0.025);
+    crown.rotation.y = Math.PI / 4; crown.position.set(ox, 5.18, oz); g.add(crown);
+    [1.1, 2.3, 3.5].forEach((ry) => {
+      const diamond = new THREE.Mesh(new THREE.OctahedronGeometry(0.22, 0), new THREE.MeshBasicMaterial({ color: 0x46e882 }));
+      diamond.scale.set(0.8, 1.3, 0.25); diamond.position.set(ox, ry, oz + 0.50); g.add(diamond);
+    });
+    const circuit = new THREE.Mesh(new THREE.BoxGeometry(0.08, 3.6, 0.04), new THREE.MeshBasicMaterial({ color: 0x2ec460 }));
+    circuit.position.set(ox, 2.3, oz + 0.49); g.add(circuit);
+  });
+  return g;
+}
+
+// Pre-build Rigs & Sets once — Consistent VIVID EMERALD GREEN EYES across ALL Doom rigs!
+const doomSeatedRig = buildDoomRig({ silhouette: false, eyeColor: 0x2eff6e });
+const doomForgeRig  = buildDoomRig({ silhouette: false, eyeColor: 0x2eff6e, bareHands: true });
+const forgeHammer   = buildHammer3D();
+forgeHammer.position.set(0, -0.15, -0.05);
+forgeHammer.rotation.x = -Math.PI * 0.52;
+doomForgeRig.arms.right.hand.group.add(forgeHammer);
+
+const doomHeroRig   = buildDoomRig({ silhouette: false, eyeColor: 0x2eff6e });
+const doomSilRig    = buildDoomRig({ silhouette: true, rimColor: 0xff7208, eyeColor: 0x3eff7c });
+const chibiBabyRig  = buildChibiRig('baby');
+const chibiChildRig = buildChibiRig('child');
+const grimoire3D    = buildGrimoire3D();
+
+const throneRoom3D   = buildThroneRoom3D();
+const forge3D        = buildForge3D();
+const burningCity3D  = buildBurningCity3D();
+const caravan3D      = buildCaravan3D();
+const campProps3D    = buildCampProps3D();
+const soldiers3D     = buildSoldierCrowd();
+const kneelingKings3D = buildKneelingKings();
+const colossalGod3D  = buildColossalGod();
+const obeliskProps3D = buildObeliskProps3D();
+
+let _lastCam = null;
+function render3D(setupFn) {
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(34, W / H, 0.1, 120);
+  setupFn(scene, camera);
+  camera.updateMatrixWorld();
+  _lastCam = camera;
+  glRenderer.render(scene, camera);
+  return glRenderer.domElement;
+}
+
+// World 3D -> Screen 2D projection helper (locks flames/sparks/beams to exact 3D props!)
+function project3D(wx, wy, wz) {
+  if (!_lastCam) return { x: W / 2, y: H / 2, z: 0 };
+  const v = new THREE.Vector3(wx, wy, wz).project(_lastCam);
+  return { x: (v.x * 0.5 + 0.5) * W, y: (-v.y * 0.5 + 0.5) * H, z: v.z };
+}
+
+// ============================================================================
+// REAL DETERMINISTIC PARTICLE & OVERLAY SYSTEMS
+// ============================================================================
+function drawVignette(c, strength = 0.86) {
+  const g = c.createRadialGradient(W * 0.5, H * 0.48, W * 0.24, W * 0.5, H * 0.5, W * 0.72);
+  g.addColorStop(0, 'rgba(9,5,7,0)'); g.addColorStop(0.62, `rgba(9,5,7,${strength * 0.42})`); g.addColorStop(1, `rgba(7,2,3,${strength})`);
+  c.fillStyle = g; c.fillRect(0, 0, W, H);
+}
+
+function drawDiegeticBanner(c, text, y = 96, alpha = 1) {
+  if (alpha <= 0) return;
+  c.save(); c.globalAlpha = alpha;
+  const grad = c.createLinearGradient(0, 0, W, 0);
+  grad.addColorStop(0, 'rgba(8,10,14,0)');
+  grad.addColorStop(0.22, 'rgba(8,10,14,0.88)');
+  grad.addColorStop(0.78, 'rgba(8,10,14,0.88)');
+  grad.addColorStop(1, 'rgba(8,10,14,0)');
+  c.fillStyle = grad; c.fillRect(0, y - 34, W, 68);
+  c.strokeStyle = 'rgba(205,165,98,0.60)'; c.lineWidth = 1.6;
+  c.beginPath(); c.moveTo(300, y - 34); c.lineTo(1620, y - 34); c.moveTo(300, y + 34); c.lineTo(1620, y + 34); c.stroke();
+  c.shadowColor = 'rgba(0,0,0,0.92)'; c.shadowBlur = 8; c.shadowOffsetY = 2;
+  c.fillStyle = '#F7F1E3'; c.font = '700 32px "CinzelBold", serif';
+  c.textAlign = 'center'; c.textBaseline = 'middle'; c.letterSpacing = '10px';
+  c.fillText(text, W / 2, y + 2);
+  c.restore();
+}
+
+// Stylized Comic-Inked Teardrop Tongues (NO opaque white oval blobs!)
+function drawFireAndEmbers(c, cx, baseY, scale, frame, green = false) {
+  c.save();
+  // Soft low-alpha ambient glow pool beneath flame
+  c.globalCompositeOperation = 'lighter';
+  const glow = c.createRadialGradient(cx, baseY - 40 * scale, 6, cx, baseY - 40 * scale, 155 * scale);
+  glow.addColorStop(0, green ? 'rgba(65,235,125,0.28)' : 'rgba(255,120,24,0.30)');
+  glow.addColorStop(1, 'rgba(0,0,0,0)');
+  c.fillStyle = glow; c.beginPath(); c.arc(cx, baseY - 40 * scale, 155 * scale, 0, Math.PI * 2); c.fill();
+  c.globalCompositeOperation = 'source-over';
+
+  const outerC = green ? '#157c3a' : '#B82C14';
+  const midC   = green ? '#34d46c' : '#EC7418';
+  const coreC  = green ? '#a6ffc4' : '#F8C43A';
+  const drawTongue = (ox, w, h, ph, col, inkW) => {
+    const sway = Math.sin(frame * 0.28 + ph) * w * 0.42;
+    const flick = 0.88 + Math.sin(frame * 0.41 + ph * 1.7) * 0.14;
+    const topY = baseY - h * flick;
+    c.beginPath();
+    c.moveTo(cx + ox - w * 0.55, baseY);
+    c.bezierCurveTo(cx + ox - w * 0.85, baseY - h * 0.42, cx + ox - w * 0.25 + sway * 0.6, baseY - h * 0.78, cx + ox + sway, topY);
+    c.bezierCurveTo(cx + ox + w * 0.35 + sway * 0.5, baseY - h * 0.72, cx + ox + w * 0.85, baseY - h * 0.38, cx + ox + w * 0.55, baseY);
+    c.closePath();
+    c.fillStyle = col; c.fill();
+    if (inkW > 0) { c.strokeStyle = '#090605'; c.lineWidth = inkW; c.stroke(); }
+  };
+
+  // Back outer crimson/green tongues + crisp ink outlines
+  drawTongue(-28 * scale, 48 * scale, 125 * scale, 0.4, outerC, 3 * scale);
+  drawTongue( 26 * scale, 46 * scale, 118 * scale, 2.1, outerC, 3 * scale);
+  drawTongue(  0,         68 * scale, 168 * scale, 1.2, outerC, 3.5 * scale);
+  // Mid orange/emerald tongues
+  drawTongue(-16 * scale, 34 * scale, 96 * scale, 1.7, midC, 0);
+  drawTongue( 16 * scale, 32 * scale, 88 * scale, 3.0, midC, 0);
+  drawTongue(  0,         48 * scale, 126 * scale, 0.8, midC, 0);
+  // Inner warm golden/mint core
+  drawTongue(  0,         26 * scale, 74 * scale, 2.4, coreC, 0);
+
+  // Rising glowing ember sparks
+  c.globalCompositeOperation = 'lighter';
+  const rng = mulberry32(7070 + Math.floor(cx * 0.3));
+  for (let i = 0; i < 20; i++) {
+    const age = ((frame * (0.042 + rng() * 0.045)) + rng()) % 1.0;
+    const px = cx + (rng() - 0.5) * 190 * scale + Math.sin(frame * 0.14 + i * 2) * 24 * scale;
+    const py = baseY - 25 * scale - age * 360 * scale;
+    c.globalAlpha = (1 - age) * 0.88;
+    c.fillStyle = green ? '#b8ffd0' : '#FFE088';
+    c.beginPath(); c.arc(px, py, (1 - age) * 3.6 * scale + 0.8, 0, Math.PI * 2); c.fill();
+  }
+  c.restore();
+}
+
+function drawLightningBolt(c, x1, y1, x2, y2, seed, color = '#56ff95', width = 10) {
+  const rng = mulberry32(seed);
+  const segs = 9;
+  const pts = [{ x: x1, y: y1 }];
+  for (let i = 1; i < segs; i++) {
+    const t = i / segs;
+    const jx = (rng() - 0.5) * 62, jy = (rng() - 0.5) * 32;
+    pts.push({ x: lerp(x1, x2, t) + jx, y: lerp(y1, y2, t) + jy });
+  }
+  pts.push({ x: x2, y: y2 });
+  c.save(); c.globalCompositeOperation = 'lighter'; c.lineCap = 'round'; c.lineJoin = 'round';
+  const strokePts = (col, lw) => {
+    c.strokeStyle = col; c.lineWidth = lw; c.beginPath();
+    pts.forEach((p, idx) => idx === 0 ? c.moveTo(p.x, p.y) : c.lineTo(p.x, p.y));
+    c.stroke();
+  };
+  strokePts(color, width * 2.2);
+  strokePts(color, width);
+  strokePts('#f0fff5', Math.max(2, width * 0.38));
+  // Short side branch fork
+  const bp = pts[Math.floor(segs / 2)];
+  c.strokeStyle = color; c.lineWidth = width * 0.55;
+  c.beginPath(); c.moveTo(bp.x, bp.y);
+  c.lineTo(bp.x + (rng() - 0.5) * 140, bp.y + (rng() - 0.5) * 90); c.stroke();
+  c.restore();
+}
+
+function drawSparksBurst(c, cx, cy, localF) {
+  if (localF < 0 || localF > 12) return;
+  const rng = mulberry32(888 + Math.floor(localF / 4));
+  c.save(); c.globalCompositeOperation = 'lighter';
+  const t = localF / 12;
+  for (let i = 0; i < 36; i++) {
+    const ang = -Math.PI * 0.95 + rng() * Math.PI * 0.90;
+    const spd = 180 + rng() * 480;
+    const px = cx + Math.cos(ang) * spd * t;
+    const py = cy + Math.sin(ang) * spd * t + 360 * t * t;
+    c.strokeStyle = i % 3 === 0 ? '#FFF7C8' : '#FF8C1A';
+    c.lineWidth = (1 - t) * 5;
+    c.beginPath(); c.moveTo(px, py); c.lineTo(px - Math.cos(ang) * 26 * (1 - t), py - Math.sin(ang) * 26 * (1 - t)); c.stroke();
+  }
+  c.restore();
+}
+
+function drawRainAndSnow(c, frame, doRain = true, snowCount = 65) {
+  c.save();
+  const rngS = mulberry32(5050);
+  for (let i = 0; i < snowCount; i++) {
+    const x0 = rngS() * W, y0 = rngS() * H, spd = 2.6 + rngS() * 3.8, r = 1.8 + rngS() * 3.4;
+    const x = (x0 + Math.sin(frame * 0.08 + i) * (14 + rngS() * 18) + W) % W;
+    const y = (y0 + frame * spd) % H;
+    c.fillStyle = `rgba(225,238,255,${0.30 + rngS() * 0.42})`;
+    c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2); c.fill();
+  }
+  if (doRain) {
+    c.globalCompositeOperation = 'lighter';
+    const rngR = mulberry32(3030);
+    for (let i = 0; i < 65; i++) {
+      const x0 = rngR() * (W + 300) - 100, y0 = rngR() * H, spd = 34 + rngR() * 20, len = 75 + rngR() * 65;
+      const x = (x0 - frame * spd * 0.20 + W * 4) % (W + 200) - 100;
+      const y = (y0 + frame * spd) % (H + 140) - 120;
+      c.strokeStyle = `rgba(210,230,255,${0.12 + rngR() * 0.14})`;
+      c.lineWidth = 1.8; c.beginPath(); c.moveTo(x, y); c.lineTo(x - len * 0.2, y + len); c.stroke();
+      if (y > 820 && y < 980 && i % 3 === 0) {
+        const rp = (y - 820) / 160;
+        c.strokeStyle = `rgba(210,230,255,${(1 - rp) * 0.26})`; c.lineWidth = 1.5;
+        c.beginPath(); c.ellipse(x, 860 + (i % 5) * 28, 6 + rp * 22, 2 + rp * 6, 0, 0, Math.PI * 2); c.stroke();
+      }
+    }
+  }
+  c.restore();
+}
+
+function drawSmokePlumes(c, frame, seed = 101, count = 10) {
+  const rng = mulberry32(seed); c.save();
+  for (let i = 0; i < count; i++) {
+    const bx = rng() * W, by = H * (0.25 + rng() * 0.65) - ((frame * (1.4 + rng() * 1.5)) % 260), r = 95 + rng() * 140;
+    const g = c.createRadialGradient(bx, by, 10, bx, by, r);
+    g.addColorStop(0, 'rgba(205,165,135,0.10)'); g.addColorStop(1, 'rgba(0,0,0,0)');
+    c.fillStyle = g; c.beginPath(); c.arc(bx, by, r, 0, Math.PI * 2); c.fill();
+  }
+  c.restore();
+}
+
+// Articulated 5-Finger Hand Pose Presets (+X curls fingers inward toward palm -Z!)
+function poseHand(hand, preset = 'relaxed') {
+  const s = hand.thumbSide;
+  const fan = [-0.20, -0.06, 0.07, 0.22];
+  if (preset === 'fist') {
+    hand.fingers.forEach((f) => { f.p1.rotation.set(1.52, 0, 0); f.p2.rotation.set(1.38, 0, 0); });
+    hand.thumb.p1.rotation.set(0.95, 0, -s * 0.58); hand.thumb.p2.rotation.set(0.85, 0, 0);
+  } else if (preset === 'grip') {
+    hand.fingers.forEach((f) => { f.p1.rotation.set(1.32, 0, 0); f.p2.rotation.set(1.22, 0, 0); });
+    hand.thumb.p1.rotation.set(0.75, 0, -s * 0.52); hand.thumb.p2.rotation.set(0.72, 0, 0);
+  } else if (preset === 'claw') {
+    hand.fingers.forEach((f, i) => { f.p1.rotation.set(0.28, 0, fan[i] * (-s)); f.p2.rotation.set(0.62, 0, 0); });
+    hand.thumb.p1.rotation.set(0.22, 0, s * 0.56); hand.thumb.p2.rotation.set(0.32, 0, 0);
+  } else if (preset === 'brace') {
+    hand.fingers.forEach((f, i) => { f.p1.rotation.set(0.45, 0, fan[i] * 0.7 * (-s)); f.p2.rotation.set(0.42, 0, 0); });
+    hand.thumb.p1.rotation.set(0.28, 0, s * 0.42); hand.thumb.p2.rotation.set(0.25, 0, 0);
+  } else {
+    // relaxed throne armrest grip
+    hand.fingers.forEach((f, i) => { f.p1.rotation.set(0.55 + i * 0.05, 0, 0); f.p2.rotation.set(0.52, 0, 0); });
+    hand.thumb.p1.rotation.set(0.38, 0, s * 0.25); hand.thumb.p2.rotation.set(0.35, 0, 0);
+  }
+}
+
+function poseSeated(rig) {
+  rig.root.position.set(0, -0.10, -1.25);
+  rig.root.rotation.set(0, 0, 0);
+  rig.legs.left.hip.rotation.x = -1.42; rig.legs.left.knee.rotation.x = 1.45;
+  rig.legs.right.hip.rotation.x = -1.42; rig.legs.right.knee.rotation.x = 1.45;
+  rig.arms.left.shoulder.rotation.set(-0.62, 0, 0.20); rig.arms.left.elbow.rotation.set(-0.82, 0, 0);
+  rig.arms.right.shoulder.rotation.set(-0.62, 0, -0.20); rig.arms.right.elbow.rotation.set(-0.82, 0, 0);
+  poseHand(rig.arms.left.hand, 'relaxed'); poseHand(rig.arms.right.hand, 'relaxed');
+}
+
+function poseStanding(rig, x = 0, y = 0, z = 0, ry = 0) {
+  rig.root.position.set(x, y, z);
+  rig.root.rotation.set(0, ry, 0);
+  rig.legs.left.hip.rotation.set(0, 0, 0); rig.legs.left.knee.rotation.set(0, 0, 0);
+  rig.legs.right.hip.rotation.set(0, 0, 0); rig.legs.right.knee.rotation.set(0, 0, 0);
+  rig.arms.left.shoulder.rotation.set(0, 0, 0.14); rig.arms.left.elbow.rotation.set(-0.15, 0, 0);
+  rig.arms.right.shoulder.rotation.set(0, 0, -0.14); rig.arms.right.elbow.rotation.set(-0.15, 0, 0);
+  poseHand(rig.arms.left.hand, 'fist'); poseHand(rig.arms.right.hand, 'fist');
+}
+
+// ============================================================================
+// 47.20s (1416f) STUDIO V2 STORYBOARD — BG DOF, GREEN EYES, DECLUTTERED, TRANSITIONS!
+// ============================================================================
+
+// CUT 1 (f0..f57): "If you were born as Doctor Doom," -> Blurred Gothic Hall + Sharp Green-Eyed Doom + Clean Title
+function cut1_ThroneOpen(c, f) {
+  c.fillStyle = '#090f12'; c.fillRect(0, 0, W, H);
+  const k = landHold(f, 24, 58, 0.14);
+  const setupCam = (cam) => { cam.position.set(-1.35, 2.25, lerp(5.25, 4.70, k)); cam.lookAt(-0.75, 1.95, -1.6); };
+  const addLights = (scene) => {
+    scene.add(new THREE.AmbientLight(0x283834, 0.40));
+    const key = new THREE.DirectionalLight(0xc8f0d8, 0.98); key.position.set(-2.4, 4.2, 4.4); scene.add(key);
+    const rim = new THREE.DirectionalLight(0x46e882, 1.55); rim.position.set(3, 3.2, -3); scene.add(rim);
+  };
+  // Soft blurred BG architecture pass -> sharp FG Doom pops cleanly!
+  drawDOFLayer(c, render3D((scene, cam) => { setupCam(cam); addLights(scene); scene.add(throneRoom3D); }), 768, 432, 'rgba(7,12,16,0.22)');
+  const fg = render3D((scene, cam) => { setupCam(cam); addLights(scene); poseSeated(doomSeatedRig); scene.add(doomSeatedRig.root); });
+  c.drawImage(fg, 0, 0);
+  const pL = project3D(-2.6, 1.15, -0.2), pR = project3D(2.6, 1.15, -0.2);
+  drawFireAndEmbers(c, pL.x, pL.y, 0.68, f, true);
+  drawFireAndEmbers(c, pR.x, pR.y, 0.68, f + 9, true);
+
+  // Subtle ambient emerald glow behind Doom (no harsh diagonal beam competing with title!)
+  c.save(); c.globalCompositeOperation = 'lighter';
+  const mood = c.createRadialGradient(1260, 440, 60, 1260, 440, 640);
+  mood.addColorStop(0, 'rgba(86,255,149,0.10)'); mood.addColorStop(1, 'rgba(0,0,0,0)');
+  c.fillStyle = mood; c.fillRect(0, 0, W, H); c.restore();
+
+  c.save(); c.textAlign = 'center'; c.textBaseline = 'middle';
+  c.font = '400 156px "AlfaSlabOne", serif'; c.lineJoin = 'round';
+  c.strokeStyle = '#070606'; c.lineWidth = 18; c.strokeText('DOOM', 460, 460);
+  const tg = c.createLinearGradient(0, 385, 0, 525); tg.addColorStop(0, '#FFE4A3'); tg.addColorStop(1, '#E6B86C');
+  c.fillStyle = tg; c.fillText('DOOM', 460, 460);
+  c.shadowColor = 'rgba(0,0,0,0.95)'; c.shadowBlur = 10;
+  c.font = 'italic 500 48px "AlegreyaItalic", serif'; c.fillStyle = '#D9B48C'; c.fillText("(that's you)", 460, 565);
+  c.restore();
+  drawVignette(c, 0.84);
+}
+
+// CUT 2 (f58..f133): "you'd forge iron bare-handed." -> SINGLE strong hammer strike synced to 2.96s anvil clang (f89)!
+function cut2_Forge(c, f, lf) {
+  c.fillStyle = '#120805'; c.fillRect(0, 0, W, H);
+  const hitF = 89; // 2.96s single heavy resonant clang!
+  const s1 = shakeOffset(f, hitF, 10, 18, 13);
+  const k = landHold(lf, 24, 76, 0.10);
+  const swing = lf < 22 ? lerp(-0.6, -1.9, easeOutQuad(lf / 22))
+    : lf < 31 ? lerp(-1.9, -0.22, easeInCubic((lf - 22) / 9))
+    : lerp(-0.22, -1.15, easeOutCubic(clamp01((lf - 31) / 36)));
+  const setupCam = (cam) => {
+    cam.position.set(0.45 + s1.x * 0.008, 2.55 + s1.y * 0.008, lerp(6.05, 5.55, k));
+    cam.lookAt(-0.15, 1.62, -0.45);
+  };
+  const addLights = (scene) => {
+    scene.add(new THREE.AmbientLight(0x3a1c10, 0.38));
+    const forgePt = new THREE.PointLight(0xff6b14, 2.3, 14); forgePt.position.set(-1.4, 1.5, -1.2); scene.add(forgePt);
+    const rim = new THREE.DirectionalLight(0xff9b38, 1.30); rim.position.set(-2.5, 3.0, 2.0); scene.add(rim);
+  };
+  // Softly blurred forge room (preserving solid anvil ground contact!) -> sharp bare-handed Doom!
+  drawDOFLayer(c, render3D((scene, cam) => { setupCam(cam); addLights(scene); scene.add(forge3D); }), 960, 540, 'rgba(18,10,6,0.16)');
+  const fg = render3D((scene, cam) => {
+    setupCam(cam); addLights(scene);
+    poseStanding(doomForgeRig, -0.68, 0.0, 0.15, 1.05);
+    doomForgeRig.arms.left.shoulder.rotation.set(-0.92, 0, 0.14);
+    doomForgeRig.arms.left.elbow.rotation.set(-0.48, 0, 0);
+    doomForgeRig.arms.right.shoulder.rotation.set(swing, 0, -0.18);
+    doomForgeRig.arms.right.elbow.rotation.set(-0.42, 0, 0);
+    poseHand(doomForgeRig.arms.left.hand, 'brace');
+    poseHand(doomForgeRig.arms.right.hand, 'grip');
+    scene.add(doomForgeRig.root);
+  });
+  c.drawImage(fg, 0, 0);
+  const pAnvil = project3D(0.35, 1.66, 0.15);
+  c.save(); c.globalCompositeOperation = 'lighter';
+  const fglow = c.createRadialGradient(260, 620, 20, 260, 620, 520);
+  fglow.addColorStop(0, 'rgba(255,105,22,0.30)'); fglow.addColorStop(1, 'rgba(0,0,0,0)');
+  c.fillStyle = fglow; c.fillRect(0, 100, 900, 980); c.restore();
+  drawFireAndEmbers(c, pAnvil.x, pAnvil.y - 2, 0.36, f, false);
+  drawSparksBurst(c, pAnvil.x, pAnvil.y, f - hitF);
+  if (f === hitF) { c.fillStyle = 'rgba(255,235,190,0.34)'; c.fillRect(0, 0, W, H); }
+  drawDiegeticBanner(c, 'FORGED IN FIRE', 100, easeOutQuad(clamp01(lf / 8)));
+  drawVignette(c, 0.84);
+}
+
+// CUT 3 (f134..f207): "[whisper] Bend dark magic to your will." -> DECLUTTERED: Grimoire + Subtle Sigil + 2 Arcs!
+function cut3_Magic(c, f, lf) {
+  c.drawImage(skyPlatesBlur['ember'], -60, -60);
+  c.fillStyle = 'rgba(6,18,12,0.32)'; c.fillRect(0, 0, W, H);
+  const k = landHold(lf, 26, 74, 0.12);
+  const glImg = render3D((scene, cam) => {
+    cam.position.set(0.24, 2.08, lerp(5.30, 4.78, k));
+    cam.lookAt(0, 2.05, 0);
+    scene.add(new THREE.AmbientLight(0x163822, 0.44));
+    const em = new THREE.PointLight(0x46e882, 2.0, 14); em.position.set(0, 2.4, 1.8); scene.add(em);
+    // Subtle etched sigil softly dimmed behind Doom (NO noisy orbiting torus hoops!)
+    const circleDisc = new THREE.Mesh(new THREE.PlaneGeometry(4.2, 4.2), new THREE.MeshBasicMaterial({ map: texArcaneCircle, transparent: true, opacity: 0.42, side: THREE.DoubleSide }));
+    circleDisc.position.set(0, 2.1, -0.95); circleDisc.rotation.z = lf * 0.025; scene.add(circleDisc);
+    poseStanding(doomHeroRig, 0, 0, 0, -0.06);
+    doomHeroRig.arms.left.shoulder.rotation.set(-1.18, 0, 0.42);
+    doomHeroRig.arms.left.elbow.rotation.set(-0.35, 0, 0);
+    doomHeroRig.arms.right.shoulder.rotation.set(-1.18, 0, -0.42);
+    doomHeroRig.arms.right.elbow.rotation.set(-0.35, 0, 0);
+    poseHand(doomHeroRig.arms.left.hand, 'claw');
+    poseHand(doomHeroRig.arms.right.hand, 'claw');
+    scene.add(doomHeroRig.root);
+    grimoire3D.position.set(0, 1.56 + Math.sin(lf * 0.10) * 0.06, 1.15);
+    grimoire3D.rotation.set(0.32, Math.sin(lf * 0.04) * 0.10, 0);
+    scene.add(grimoire3D);
+  });
+  c.drawImage(glImg, 0, 0);
+  const pBook = project3D(0, 1.65, 1.15);
+  // Just 2 clean forked emerald arcs radiating softly from the grimoire
+  drawLightningBolt(c, pBook.x - 24, pBook.y - 18, pBook.x - 320, 220, 410 + Math.floor(f / 2), '#46e882', 6);
+  drawLightningBolt(c, pBook.x + 24, pBook.y - 18, pBook.x + 340, 240, 520 + Math.floor(f / 2), '#6bffa0', 6);
+  drawVignette(c, 0.80);
+}
+
+// CUT 4 (f208..f250): "[angry] Crush armies." -> Blurred Ember Sky + Textured Battlefield + Shockwave!
+function cut4_Armies(c, f, lf) {
+  c.drawImage(skyPlatesBlur['ember'], -60, -60);
+  const sh = shakeOffset(f, 214, 10, 22, 16);
+  const glImg = render3D((scene, cam) => {
+    cam.position.set(-0.6 + sh.x * 0.01, 2.15 + sh.y * 0.01, 5.2);
+    cam.lookAt(0, 1.5, -3.5);
+    scene.add(new THREE.AmbientLight(0x3a261e, 0.42));
+    const key = new THREE.DirectionalLight(0xff9c4a, 1.15); key.position.set(2, 4, 3); scene.add(key);
+    const ground = new THREE.Mesh(new THREE.PlaneGeometry(32, 26), toonMat(0xffffff, { map: uvClone(texBattlefield, 5, 4) }));
+    ground.rotation.x = -Math.PI / 2; scene.add(ground);
+    poseStanding(doomHeroRig, 1.95, 0, 1.55, Math.PI - 0.52);
+    doomHeroRig.arms.left.shoulder.rotation.set(-1.35, 0, 0.25);
+    poseHand(doomHeroRig.arms.left.hand, 'claw');
+    scene.add(doomHeroRig.root);
+    const blast = Math.max(0, (lf - 6) * 0.11);
+    soldiers3D.children.forEach((sg, i) => {
+      sg.rotation.x = -Math.min(1.35, blast * (0.55 + (i % 4) * 0.22));
+      sg.position.y = Math.max(0, Math.sin(clamp01(blast * 0.65) * Math.PI) * 0.60);
+    });
+    scene.add(soldiers3D);
+  });
+  c.drawImage(glImg, 0, 0);
+  if (lf >= 5 && lf <= 22) {
+    const p = (lf - 5) / 17;
+    c.save(); c.globalCompositeOperation = 'lighter';
+    c.strokeStyle = `rgba(110,255,160,${(1 - p) * 0.85})`; c.lineWidth = 14 * (1 - p) + 3;
+    c.beginPath(); c.ellipse(900, 620, 140 + p * 840, 48 + p * 210, 0, 0, Math.PI * 2); c.stroke();
+    c.restore();
+  }
+  drawSmokePlumes(c, f, 212, 8);
+  drawVignette(c, 0.82);
+}
+
+// CUT 5 (f251..f291): "Topple gods." -> Blurred Storm Sky + Wide Dutch-Tilt vs Colossal God!
+function cut5_Gods(c, f, lf) {
+  c.save();
+  c.translate(W / 2, H / 2); c.rotate((-3.5 * Math.PI) / 180); c.translate(-W / 2, -H / 2);
+  c.drawImage(skyPlatesBlur['ember'], -80, -80);
+  const sh = shakeOffset(f, 254, 10, 18, 13);
+  const glImg = render3D((scene, cam) => {
+    cam.position.set(-1.35 + sh.x * 0.01, 2.75 + sh.y * 0.01, 13.8);
+    cam.lookAt(0.2, 6.2, -10.5);
+    scene.add(new THREE.AmbientLight(0x281822, 0.40));
+    const ledge = inkPart(new THREE.CylinderGeometry(2.6, 3.6, 2.8, 8), 0x1b161a, 0.04, { map: uvClone(texBattlefield, 2, 1) });
+    ledge.position.set(-2.35, -1.4, 4.6); scene.add(ledge);
+    poseStanding(doomSilRig, -2.35, 0, 4.6, Math.PI + 0.36);
+    doomSilRig.arms.left.shoulder.rotation.set(-2.25, 0, 0.30);
+    doomSilRig.arms.right.shoulder.rotation.set(-2.25, 0, -0.30);
+    poseHand(doomSilRig.arms.left.hand, 'claw');
+    poseHand(doomSilRig.arms.right.hand, 'claw');
+    scene.add(doomSilRig.root);
+    scene.add(colossalGod3D);
+  });
+  c.drawImage(glImg, 0, 0);
+  const pLHand = project3D(-2.65, 3.25, 4.4), pRHand = project3D(-1.95, 3.25, 4.4), pGod = project3D(0.0, 6.2, -8.8);
+  drawLightningBolt(c, pLHand.x, pLHand.y, pGod.x - 45, pGod.y, 1400 + Math.floor(f / 2), '#58ff9a', 10);
+  drawLightningBolt(c, pRHand.x, pRHand.y, pGod.x + 45, pGod.y, 1500 + Math.floor(f / 2), '#58ff9a', 10);
+  if (f >= 253 && f <= 256) { c.fillStyle = 'rgba(220,255,235,0.36)'; c.fillRect(-100, -100, W + 200, H + 200); }
+  c.restore();
+  drawVignette(c, 0.84);
+}
+
+// CUT 6 (f292..f405): "[majestic] Rule an entire nation from a throne of cold steel." -> Move-Land-Hold Pullback!
+function cut6_ThroneReturn(c, f, lf) {
+  c.fillStyle = '#080e12'; c.fillRect(0, 0, W, H);
+  const p = landHold(lf, 52, 114, 0.12);
+  const setupCam = (cam) => { cam.position.set(lerp(0.55, 0.0, p), lerp(2.1, 3.25, p), lerp(4.2, 7.6, p)); cam.lookAt(0, 2.05, -1.8); };
+  const addLights = (scene) => {
+    scene.add(new THREE.AmbientLight(0x283a3c, 0.42));
+    const key = new THREE.DirectionalLight(0xc8e4f5, 1.02); key.position.set(-2.5, 5, 4.5); scene.add(key);
+    const rim = new THREE.DirectionalLight(0x46e882, 1.50); rim.position.set(3, 3.5, -4); scene.add(rim);
+  };
+  drawDOFLayer(c, render3D((scene, cam) => { setupCam(cam); addLights(scene); scene.add(throneRoom3D); }), 768, 432, 'rgba(8,14,18,0.22)');
+  const fg = render3D((scene, cam) => { setupCam(cam); addLights(scene); poseSeated(doomSeatedRig); scene.add(doomSeatedRig.root); });
+  c.drawImage(fg, 0, 0);
+  const pL = project3D(-2.6, 1.15, -0.2), pR = project3D(2.6, 1.15, -0.2);
+  drawFireAndEmbers(c, pL.x, pL.y, 0.56, f, true);
+  drawFireAndEmbers(c, pR.x, pR.y, 0.56, f + 7, true);
+  drawDiegeticBanner(c, 'CASTLE DOOM  ·  LATVERIA', 102, easeOutQuad(clamp01(lf / 12)));
+  drawVignette(c, 0.82);
+}
+
+// CUT 7 (f406..f446): "Kings would kneel." -> Blurred Hall BG + Sharp Bowing Kings & Doom!
+function cut7_KingsKneel(c, f, lf) {
+  c.fillStyle = '#0b1014'; c.fillRect(0, 0, W, H);
+  const k = landHold(lf, 18, 41, 0.12);
+  const setupCam = (cam) => { cam.position.set(0, lerp(5.05, 4.65, k), lerp(8.0, 7.1, k)); cam.lookAt(0, 0.72, -0.2); };
+  const addLights = (scene) => {
+    scene.add(new THREE.AmbientLight(0x3a3228, 0.42));
+    const key = new THREE.DirectionalLight(0xffd28a, 1.10); key.position.set(0, 6, -2.5); scene.add(key);
+  };
+  drawDOFLayer(c, render3D((scene, cam) => { setupCam(cam); addLights(scene); scene.add(throneRoom3D); }), 860, 484, 'rgba(10,12,16,0.22)');
+  const fg = render3D((scene, cam) => { setupCam(cam); addLights(scene); poseSeated(doomSeatedRig); scene.add(doomSeatedRig.root); scene.add(kneelingKings3D); });
+  c.drawImage(fg, 0, 0);
+  drawVignette(c, 0.84);
+}
+
+// CUT 8 (f447..f493): "Empires would burn." -> Blurred Sky & Towers + Sharp Back-View Doom!
+function cut8_EmpiresBurn(c, f, lf) {
+  c.drawImage(skyPlatesBlur['ember'], -60, -60);
+  const k = landHold(lf, 20, 47, 0.12);
+  const setupCam = (cam) => { cam.position.set(-0.85, 2.75, lerp(6.4, 5.75, k)); cam.lookAt(0.45, 2.1, -7.5); };
+  const addLights = (scene) => {
+    scene.add(new THREE.AmbientLight(0x451c12, 0.42));
+    const fire = new THREE.DirectionalLight(0xff7a22, 1.40); fire.position.set(0, 2.5, -5); scene.add(fire);
+  };
+  drawDOFLayer(c, render3D((scene, cam) => { setupCam(cam); addLights(scene); scene.add(burningCity3D); }), 768, 432, 'rgba(20,8,6,0.20)');
+  const p1 = project3D(1.9, 1.8, -10.2), p2 = project3D(-0.3, 3.0, -8.6), p3 = project3D(3.9, 2.4, -8.0);
+  drawFireAndEmbers(c, p1.x, p1.y, 0.82, f, false);
+  drawFireAndEmbers(c, p2.x, p2.y, 1.18, f + 5, false);
+  drawFireAndEmbers(c, p3.x, p3.y, 1.00, f + 11, false);
+  const fg = render3D((scene, cam) => { setupCam(cam); addLights(scene); poseStanding(doomHeroRig, -1.75, 0.35, 1.95, Math.PI + 0.35); scene.add(doomHeroRig.root); });
+  c.drawImage(fg, 0, 0);
+  drawSmokePlumes(c, f, 303, 9);
+  drawVignette(c, 0.86);
+}
+
+// CUT 9 (f494..f583): "[menacing] Every rival on Earth would tremble at your name." -> Blurred Sky + Softer Key ECU!
+function cut9_RivalsECU(c, f, lf) {
+  c.drawImage(skyPlatesBlur['ember'], -60, -60);
+  const k = landHold(lf, 32, 90, 0.14);
+  const glImg = render3D((scene, cam) => {
+    cam.position.set(0.16, 2.74, lerp(2.28, 1.92, k));
+    cam.lookAt(0, 2.68, 0.1);
+    scene.add(new THREE.AmbientLight(0x222026, 0.34));
+    const key = new THREE.DirectionalLight(0xd0e2f5, 1.08); key.position.set(-1.3, 2.8, 3.8); scene.add(key);
+    const rim = new THREE.DirectionalLight(0x46e882, 1.45); rim.position.set(2.8, 2.4, -1.5); scene.add(rim);
+    poseStanding(doomHeroRig, 0, 0, 0, -0.10);
+    scene.add(doomHeroRig.root);
+  });
+  c.drawImage(glImg, 0, 0);
+  drawDiegeticBanner(c, 'LATVERIA  ·  SOVEREIGN', 940, easeOutQuad(clamp01((lf - 6) / 10)));
+  drawVignette(c, 0.88);
+}
+
+// CUT 10 (f584..f612): Exact 29f VHS << REW inside user's natural 1.32s pause!
+function cut10_VHS(c, f, lf) {
+  cut8_EmpiresBurn(octx1, Math.max(447, 493 - lf), Math.max(0, 46 - lf));
+  cut2_Forge(octx2, Math.max(58, 133 - lf), Math.max(0, 75 - lf));
+  c.clearRect(0, 0, W, H);
+  c.drawImage(octx1.canvas, 0, 0);
+  c.save(); c.globalAlpha = 0.5; c.drawImage(octx2.canvas, 0, 0); c.restore();
+  c.fillStyle = 'rgba(0,0,0,0.23)';
+  for (let y = 30; y < H; y += 30) c.fillRect(0, y, W, 3);
+  [{ y: (105 + lf * 18) % H, h: 60, lift: 0.32 }, { y: (721 + lf * 24) % H, h: 62, lift: 0.18 }, { y: (901 + lf * 14) % H, h: 44, lift: 0.18 }].forEach((b) => {
+    c.fillStyle = `rgba(255,255,255,${b.lift})`; c.fillRect(0, b.y, W, b.h);
+    c.fillStyle = 'rgba(127,163,176,0.5)'; c.fillRect(0, b.y, W, 3);
+    c.fillStyle = 'rgba(194,65,74,0.5)'; c.fillRect(0, b.y + b.h - 4, W, 4);
+  });
+  if (Math.floor(lf / 6) % 2 === 0 || lf < 20) {
+    c.save(); c.fillStyle = '#FDF0E4'; c.strokeStyle = '#0A0807'; c.lineWidth = 7; c.lineJoin = 'round';
+    [1598, 1660].forEach((tx) => { c.beginPath(); c.moveTo(tx, 136); c.lineTo(tx + 60, 102); c.lineTo(tx + 60, 170); c.closePath(); c.fill(); c.stroke(); });
+    c.font = 'italic 400 38px "AlfaSlabOne", serif'; c.textAlign = 'left'; c.textBaseline = 'middle';
+    c.lineWidth = 4; c.strokeText('REW', 1748, 138); c.fillText('REW', 1748, 138); c.restore();
+  }
+}
+
+// CUTS 11-15 (f613..f865): Soft-Blurred Caravan BG + Sharp Baby Victor + 4 Hologram Pops!
+function cut11_15_Wagon(c, f, lf) {
+  c.fillStyle = '#120a06'; c.fillRect(0, 0, W, H);
+  const k = landHold(lf, 48, 253, 0.08);
+  const setupCam = (cam) => { cam.position.set(0, 1.55, lerp(5.25, 4.82, k)); cam.lookAt(0, 1.32, 0); };
+  const addLights = (scene) => {
+    scene.add(new THREE.AmbientLight(0x4a382a, 0.44));
+    const lantern = new THREE.DirectionalLight(0xffcb8c, 1.02); lantern.position.set(-1.5, 3.6, 2.8); scene.add(lantern);
+    const moon = new THREE.DirectionalLight(0x88b4e6, 0.62); moon.position.set(-3.0, 2.5, -1.5); scene.add(moon);
+  };
+  drawDOFLayer(c, render3D((scene, cam) => { setupCam(cam); addLights(scene); scene.add(caravan3D); }), 960, 540, 'rgba(14,10,8,0.16)');
+  const fg = render3D((scene, cam) => { setupCam(cam); addLights(scene); chibiBabyRig.root.rotation.y = Math.sin(lf * 0.025) * 0.06; scene.add(chibiBabyRig.root); });
+  c.drawImage(fg, 0, 0);
+
+  const cone = c.createLinearGradient(960, -40, 960, 980);
+  cone.addColorStop(0, 'rgba(155,225,255,0.18)'); cone.addColorStop(1, 'rgba(155,225,255,0.01)');
+  c.fillStyle = cone; c.beginPath(); c.moveTo(780, -40); c.lineTo(1140, -40); c.lineTo(1480, 1080); c.lineTo(440, 1080); c.closePath(); c.fill();
+
+  const bx = 960, by = 520;
+  const drawBurst = (t) => {
+    const p = easeOutQuad(clamp01(t));
+    c.save(); c.strokeStyle = '#FFFFFF'; c.lineWidth = 7; c.lineCap = 'round';
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2;
+      c.beginPath(); c.moveTo(bx + Math.cos(a) * lerp(90, 190, p), by + Math.sin(a) * lerp(90, 190, p));
+      c.lineTo(bx + Math.cos(a) * lerp(135, 245, p), by + Math.sin(a) * lerp(135, 245, p)); c.stroke();
+    }
+    c.restore();
+  };
+  const drawHolo = (traceFn) => {
+    c.save();
+    c.strokeStyle = 'rgba(90,225,255,0.42)'; c.lineWidth = 3; c.setLineDash([18, 12]);
+    c.beginPath(); c.arc(bx, by, 265, lf * 0.02, lf * 0.02 + Math.PI * 2); c.stroke();
+    c.setLineDash([]); c.fillStyle = 'rgba(130,225,255,0.20)'; traceFn(); c.fill();
+    c.lineCap = 'round'; c.lineJoin = 'round';
+    c.strokeStyle = '#3A70B0'; c.lineWidth = 22; traceFn(); c.stroke();
+    c.strokeStyle = '#FFFFFF'; c.lineWidth = 10; c.setLineDash([38, 16]); traceFn(); c.stroke();
+    c.restore();
+  };
+  // Exact word-locked hologram pops from cues_v2.json!
+  if (f >= 733 && f < 758) drawHolo(() => { c.beginPath(); c.moveTo(bx - 150, by - 175); c.quadraticCurveTo(bx, by - 240, bx + 150, by - 175); c.lineTo(bx + 160, by + 35); c.quadraticCurveTo(bx + 125, by + 150, bx, by + 175); c.quadraticCurveTo(bx - 125, by + 150, bx - 160, by + 35); c.closePath(); });
+  else if (f >= 758 && f < 763) drawBurst((f - 758) / 5);
+  else if (f >= 768 && f < 790) drawHolo(() => { c.beginPath(); c.moveTo(bx - 155, by + 120); c.lineTo(bx - 155, by - 105); c.lineTo(bx - 85, by - 105); c.lineTo(bx - 85, by - 55); c.lineTo(bx - 35, by - 55); c.lineTo(bx - 35, by - 175); c.lineTo(bx, by - 235); c.lineTo(bx + 35, by - 175); c.lineTo(bx + 35, by - 55); c.lineTo(bx + 85, by - 55); c.lineTo(bx + 85, by - 105); c.lineTo(bx + 155, by - 105); c.lineTo(bx + 155, by + 120); c.closePath(); });
+  else if (f >= 790 && f < 795) drawBurst((f - 790) / 5);
+  else if (f >= 799 && f < 819) drawHolo(() => { c.beginPath(); c.moveTo(bx, by - 190); c.lineTo(bx + 145, by - 125); c.lineTo(bx + 120, by + 65); c.lineTo(bx, by + 185); c.lineTo(bx - 120, by + 65); c.lineTo(bx - 145, by - 125); c.closePath(); });
+  else if (f >= 819 && f < 824) drawBurst((f - 819) / 5);
+  else if (f >= 827 && f < 850) drawHolo(() => { c.beginPath(); c.moveTo(bx - 165, by - 35); c.lineTo(bx - 180, by - 190); c.lineTo(bx - 70, by - 110); c.lineTo(bx, by - 225); c.lineTo(bx + 70, by - 110); c.lineTo(bx + 180, by - 190); c.lineTo(bx + 165, by - 35); c.closePath(); });
+  else if (f >= 850 && f < 855) drawBurst((f - 850) / 5);
+
+  drawDiegeticBanner(c, 'ZEFIRO CAMP  ·  AGE 0', 98, easeOutQuad(clamp01(lf / 12)));
+  drawVignette(c, 0.56);
+}
+
+// CUT 16 (f866..f1061): "[sighs] Just freezing mountain wind..." -> Blurred Night Sky & Camp BG + Sharp Chibi!
+function cut16_Camp(c, f, lf) {
+  c.drawImage(skyPlatesBlur['night'], -60, -60);
+  const p = landHold(lf, 90, 196, 0.14);
+  const setupCam = (cam) => { cam.position.set(lerp(0.55, 0.15, p), lerp(2.15, 1.62, p), lerp(7.2, 4.9, p)); cam.lookAt(0, lerp(1.45, 1.38, p), lerp(-1.8, -0.3, p)); };
+  const addLights = (scene) => {
+    scene.add(new THREE.AmbientLight(0x28364c, 0.42));
+    const moon = new THREE.DirectionalLight(0xa8c8f0, 0.90); moon.position.set(2.2, 4.8, 1.5); scene.add(moon);
+    const fire = new THREE.PointLight(0xff8c33, 2.0, 12); fire.position.set(-1.65, 0.9, -1.8); scene.add(fire);
+  };
+  drawDOFLayer(c, render3D((scene, cam) => { setupCam(cam); addLights(scene); scene.add(campProps3D); }), 860, 484, 'rgba(10,16,28,0.20)');
+  const pCamp = project3D(-1.65, 0.24, -2.2);
+  drawFireAndEmbers(c, pCamp.x, pCamp.y, lerp(0.52, 0.64, p), f, false);
+  const fg = render3D((scene, cam) => {
+    setupCam(cam); addLights(scene);
+    chibiChildRig.root.rotation.y = -0.12;
+    chibiChildRig.brows.forEach((b, i) => { b.visible = true; b.rotation.z = i === 0 ? -0.18 : 0.18; b.position.y = 1.48; });
+    scene.add(chibiChildRig.root);
+  });
+  c.drawImage(fg, 0, 0);
+  drawRainAndSnow(c, f, true, 65);
+  drawDiegeticBanner(c, 'CARPATHIAN MOUNTAINS  ·  WINTER', 98, easeOutQuad(clamp01(lf / 12)));
+  drawVignette(c, 0.66);
+}
+
+// CUT 17 (f1062..f1121): "And the deadliest weapon in your world?" -> Soft Key + Blurred Night Sky + Glare!
+function cut17_ChibiGlare(c, f, lf) {
+  c.drawImage(skyPlatesBlur['night'], -60, -60);
+  const fierce = f >= 1088; // 1-frame fierce glare swap!
+  const k = landHold(lf, 24, 60, 0.12);
+  const glImg = render3D((scene, cam) => {
+    cam.position.set(0.10, 1.48, lerp(3.15, 2.72, k));
+    cam.lookAt(0, 1.38, 0);
+    scene.add(new THREE.AmbientLight(0x28364a, 0.42));
+    const fire = new THREE.PointLight(0xff7a28, 1.2, 8); fire.position.set(-1.6, 1.0, 2.4); scene.add(fire);
+    const moon = new THREE.DirectionalLight(0x98c0f0, 0.80); moon.position.set(0.8, 2.5, 4.2); scene.add(moon);
+    chibiChildRig.brows.forEach((b, i) => {
+      b.visible = true;
+      b.rotation.z = fierce ? (i === 0 ? -0.44 : 0.44) : (i === 0 ? -0.16 : 0.16);
+      b.position.y = fierce ? 1.44 : 1.48;
+    });
+    scene.add(chibiChildRig.root);
+  });
+  c.drawImage(glImg, 0, 0);
+  drawRainAndSnow(c, f, false, 38);
+  drawVignette(c, 0.82);
+}
+
+// CUT 18 (f1122..f1173): Exact 52f Black Chapter Card (6+10+24+9+3)
+function cut18_ChapterCard(c, lf) {
+  c.fillStyle = '#010101'; c.fillRect(0, 0, W, H);
+  let alpha = 0;
+  if (lf >= 6 && lf < 16) alpha = (lf - 5) / 10;
+  else if (lf >= 16 && lf < 40) alpha = 1;
+  else if (lf >= 40 && lf < 49) alpha = Math.max(0, 1 - (lf - 39) / 9);
+  if (alpha <= 0) return;
+  c.save(); c.globalAlpha = alpha;
+  c.strokeStyle = '#C89B44'; c.lineWidth = 6; c.beginPath(); c.arc(960, 372, 45, 0, Math.PI * 2); c.stroke();
+  c.fillStyle = '#8A94A0'; c.beginPath(); c.roundRect(942, 348, 36, 48, 8); c.fill();
+  c.fillStyle = '#010101'; c.fillRect(948, 362, 9, 5); c.fillRect(963, 362, 9, 5);
+  c.fillStyle = '#CEA054'; c.font = '700 32px "CinzelBold", serif';
+  c.textAlign = 'center'; c.textBaseline = 'middle'; c.letterSpacing = '13px'; c.fillText('CHAPTER I', 960, 484);
+  c.letterSpacing = '0px'; c.shadowColor = 'rgba(255,230,190,0.14)'; c.shadowBlur = 14;
+  c.fillStyle = '#E8DCC6'; c.font = '400 84px "PirataOne", serif'; c.fillText('Latveria', 960, 622);
+  c.restore();
+}
+
+// CUT 19 (f1174..f1199): "Not magic."
+function cut19_NotMagic(c, f, lf) {
+  c.fillStyle = '#06110b'; c.fillRect(0, 0, W, H);
+  const p = lf / 26;
+  const glImg = render3D((scene, cam) => {
+    cam.position.set(0.15, 0.72, 2.35 - p * 0.14); cam.lookAt(0, 0.05, 0);
+    scene.add(new THREE.AmbientLight(0x163822, 0.45));
+    const em = new THREE.PointLight(0x46e882, 2.2, 8); em.position.set(0, 1.2, 1.2); scene.add(em);
+    const sigil = new THREE.Mesh(new THREE.PlaneGeometry(2.5, 2.5), new THREE.MeshBasicMaterial({ map: texArcaneCircle, transparent: true, opacity: 0.65, side: THREE.DoubleSide }));
+    sigil.rotation.x = -Math.PI / 2; sigil.rotation.z = p * 0.6; sigil.position.y = -0.25; scene.add(sigil);
+    grimoire3D.position.set(0, 0.06, 0); grimoire3D.rotation.set(0.42, p * 0.24, 0); scene.add(grimoire3D);
+  });
+  c.drawImage(glImg, 0, 0);
+  c.save(); c.lineCap = 'round';
+  const sl = clamp01((lf - 4) / 7);
+  if (lf >= 4) {
+    c.strokeStyle = '#090202'; c.lineWidth = 34; c.beginPath(); c.moveTo(640, 260); c.lineTo(lerp(640, 1280, sl), lerp(260, 820, sl)); c.stroke();
+    c.strokeStyle = '#DC261E'; c.lineWidth = 22; c.beginPath(); c.moveTo(640, 260); c.lineTo(lerp(640, 1280, sl), lerp(260, 820, sl)); c.stroke();
+  }
+  c.restore();
+  drawVignette(c, 0.85);
+}
+
+// CUT 20 (f1200..f1235): "Not steel."
+function cut20_NotSteel(c, f, lf) {
+  c.fillStyle = '#0e0a0a'; c.fillRect(0, 0, W, H);
+  const glImg = render3D((scene, cam) => {
+    cam.position.set(1.65, 2.38, 2.75 - lf * 0.008); cam.lookAt(0.35, 1.48, 0.15);
+    scene.add(new THREE.AmbientLight(0x3a2822, 0.42));
+    const sp = new THREE.PointLight(0xff8c30, 2.2, 8); sp.position.set(0.5, 2.4, 1.5); scene.add(sp);
+    const rim = new THREE.DirectionalLight(0xffaa55, 1.15); rim.position.set(-2.0, 2.6, -1.0); scene.add(rim);
+    scene.add(forge3D);
+  });
+  c.drawImage(glImg, 0, 0);
+  const pAnv = project3D(0.35, 1.62, 0.15);
+  drawFireAndEmbers(c, pAnv.x, pAnv.y - 2, 0.34, f, false);
+  c.save(); c.lineCap = 'round';
+  const sl = clamp01((lf - 4) / 7);
+  if (lf >= 4) {
+    c.strokeStyle = '#090202'; c.lineWidth = 34; c.beginPath(); c.moveTo(1280, 260); c.lineTo(lerp(1280, 640, sl), lerp(260, 820, sl)); c.stroke();
+    c.strokeStyle = '#DC261E'; c.lineWidth = 22; c.beginPath(); c.moveTo(1280, 260); c.lineTo(lerp(1280, 640, sl), lerp(260, 820, sl)); c.stroke();
+  }
+  c.restore();
+  drawVignette(c, 0.85);
+}
+
+// CUT 21 (f1236..f1415): "[intense] Your own relentless, unbreakable ambition. [proud] Welcome to Latveria."
+function cut21_Finale(c, f, lf) {
+  c.drawImage(skyPlatesBlur['ember'], -60, -60);
+  const impactF = 1303; // 43.42s climax boom on "ambition"!
+  const sh = shakeOffset(f, impactF, 12, 24, 18);
+  const k = landHold(lf, 48, 180, 0.10);
+  const setupCam = (cam) => { cam.position.set(sh.x * 0.01, 2.25 + sh.y * 0.01, lerp(7.5, 6.75, k)); cam.lookAt(0, 2.15, -0.8); };
+  const addLights = (scene) => { scene.add(new THREE.AmbientLight(0x281818, 0.38)); };
+  drawDOFLayer(c, render3D((scene, cam) => { setupCam(cam); addLights(scene); scene.add(obeliskProps3D); }), 960, 540, 'rgba(18,8,8,0.16)');
+  const fg = render3D((scene, cam) => { setupCam(cam); addLights(scene); poseStanding(doomSilRig, 0, 0, 0, 0.08); scene.add(doomSilRig.root); });
+  c.drawImage(fg, 0, 0);
+  drawFireAndEmbers(c, 460, 1086, 0.94, f, false);
+  drawFireAndEmbers(c, 1460, 1086, 0.94, f + 8, false);
+  drawSmokePlumes(c, f, 808, 9);
+
+  if (f >= impactF && f < impactF + 8) {
+    c.fillStyle = `rgba(255,248,230,${0.86 * (1 - (f - impactF) / 8)})`; c.fillRect(0, 0, W, H);
+    return;
+  } else if (f >= impactF + 8 && f < impactF + 18) {
+    c.fillStyle = '#000000'; c.fillRect(0, 0, W, H);
+    return;
+  }
+  if (f >= impactF + 18) {
+    const ta = easeOutQuad(clamp01((f - (impactF + 18)) / 12));
+    c.save(); c.globalAlpha = ta;
+    const band = c.createLinearGradient(0, 720, 0, 960);
+    band.addColorStop(0, 'rgba(0,0,0,0)'); band.addColorStop(0.35, 'rgba(0,0,0,0.72)'); band.addColorStop(0.75, 'rgba(0,0,0,0.72)'); band.addColorStop(1, 'rgba(0,0,0,0)');
+    c.fillStyle = band; c.fillRect(0, 720, W, 240);
+    c.shadowColor = 'rgba(0,0,0,0.95)'; c.shadowBlur = 16;
+    c.fillStyle = '#F0E4CC'; c.font = '400 162px "PirataOne", serif';
+    c.textAlign = 'center'; c.textBaseline = 'middle'; c.letterSpacing = '8px';
+    c.fillText('Doom', 960, 818);
+    c.font = '700 26px "CinzelBold", serif'; c.fillStyle = '#D4A858'; c.letterSpacing = '14px';
+    c.fillText('LATVERIA', 960, 916);
+    c.restore();
+  }
+  drawVignette(c, 0.88);
+}
+
+// ============================================================================
+// MOTIVATED TRANSITION COMPOSITOR (WHIP-PAN, FLASH WIPE, MIST, DISSOLVE!)
+// ============================================================================
+function renderSceneById(c, id, f) {
+  if (id === 1) cut1_ThroneOpen(c, f);
+  else if (id === 2) cut2_Forge(c, f, f - 58);
+  else if (id === 3) cut3_Magic(c, f, f - 134);
+  else if (id === 4) cut4_Armies(c, f, f - 208);
+  else if (id === 5) cut5_Gods(c, f, f - 251);
+  else if (id === 6) cut6_ThroneReturn(c, f, f - 292);
+  else if (id === 7) cut7_KingsKneel(c, f, f - 406);
+  else if (id === 8) cut8_EmpiresBurn(c, f, f - 447);
+  else if (id === 9) cut9_RivalsECU(c, f, f - 494);
+  else if (id === 10) cut10_VHS(c, f, f - 584);
+  else if (id === 11) cut11_15_Wagon(c, f, f - 613);
+  else if (id === 16) cut16_Camp(c, f, f - 866);
+  else if (id === 17) cut17_ChibiGlare(c, f, f - 1062);
+  else if (id === 18) cut18_ChapterCard(c, f - 1122);
+  else if (id === 19) cut19_NotMagic(c, f, f - 1174);
+  else if (id === 20) cut20_NotSteel(c, f, f - 1200);
+  else cut21_Finale(c, f, f - 1236);
+}
+
+function drawWhipPan(c, fromId, toId, f, startF, dur = 5) {
+  const t = clamp01((f - startF) / dur);
+  const e = easeInOutCubic(t);
+  renderSceneById(octx1, fromId, f);
+  renderSceneById(octx2, toId, f);
+  c.fillStyle = '#070606'; c.fillRect(0, 0, W, H);
+  // Subtle directional smear copies mimicking optical motion blur!
+  c.save();
+  for (let s = 0; s < 3; s++) {
+    c.globalAlpha = s === 0 ? 1.0 : 0.25;
+    c.drawImage(octx1.canvas, -e * W - s * 55, 0);
+    c.drawImage(octx2.canvas, (1 - e) * W + s * 55, 0);
+  }
+  c.restore();
+}
+
+function drawCrossDissolve(c, fromId, toId, f, startF, dur = 8, tint = null) {
+  const t = easeInOutCubic(clamp01((f - startF) / dur));
+  renderSceneById(octx1, fromId, f);
+  renderSceneById(octx2, toId, f);
+  c.drawImage(octx1.canvas, 0, 0);
+  c.save(); c.globalAlpha = t; c.drawImage(octx2.canvas, 0, 0); c.restore();
+  if (tint) {
+    const bell = Math.sin(t * Math.PI);
+    c.save(); c.globalAlpha = bell * tint.alpha;
+    c.fillStyle = tint.color; c.fillRect(0, 0, W, H); c.restore();
+  }
+}
+
+window.__renderFrame = function(frame) {
+  ctx.clearRect(0, 0, W, H);
+  // Transitions cleanly hand off between worlds!
+  if (frame >= 56 && frame < 61) return drawWhipPan(ctx, 1, 2, frame, 56, 5);
+  if (frame >= 131 && frame < 137) return drawCrossDissolve(ctx, 2, 3, frame, 131, 6, { color: '#ff962e', alpha: 0.72 });
+  if (frame >= 206 && frame < 211) return drawWhipPan(ctx, 3, 4, frame, 206, 5);
+  if (frame >= 249 && frame < 253) return drawCrossDissolve(ctx, 4, 5, frame, 249, 4, { color: '#58ff9a', alpha: 0.48 });
+  if (frame >= 287 && frame < 297) return drawCrossDissolve(ctx, 5, 6, frame, 287, 10, { color: '#0c2418', alpha: 0.78 });
+  if (frame >= 402 && frame < 410) return drawCrossDissolve(ctx, 6, 7, frame, 402, 8, { color: '#06080b', alpha: 0.35 });
+  if (frame >= 444 && frame < 451) return drawCrossDissolve(ctx, 7, 8, frame, 444, 7, { color: '#ff6a18', alpha: 0.40 });
+  if (frame >= 490 && frame < 498) return drawCrossDissolve(ctx, 8, 9, frame, 490, 8, null);
+  if (frame >= 860 && frame < 872) return drawCrossDissolve(ctx, 11, 16, frame, 860, 12, { color: '#060910', alpha: 0.85 });
+  if (frame >= 1059 && frame < 1065) return drawCrossDissolve(ctx, 16, 17, frame, 1059, 6, null);
+  if (frame >= 1198 && frame < 1202) return drawCrossDissolve(ctx, 19, 20, frame, 1198, 4, { color: '#dc261e', alpha: 0.42 });
+  if (frame >= 1232 && frame < 1240) return drawCrossDissolve(ctx, 20, 21, frame, 1232, 8, { color: '#0a0404', alpha: 0.75 });
+
+  if (frame < 58) renderSceneById(ctx, 1, frame);
+  else if (frame < 134) renderSceneById(ctx, 2, frame);
+  else if (frame < 208) renderSceneById(ctx, 3, frame);
+  else if (frame < 251) renderSceneById(ctx, 4, frame);
+  else if (frame < 292) renderSceneById(ctx, 5, frame);
+  else if (frame < 406) renderSceneById(ctx, 6, frame);
+  else if (frame < 447) renderSceneById(ctx, 7, frame);
+  else if (frame < 494) renderSceneById(ctx, 8, frame);
+  else if (frame < 584) renderSceneById(ctx, 9, frame);
+  else if (frame < 613) renderSceneById(ctx, 10, frame);
+  else if (frame < 866) renderSceneById(ctx, 11, frame);
+  else if (frame < 1062) renderSceneById(ctx, 16, frame);
+  else if (frame < 1122) renderSceneById(ctx, 17, frame);
+  else if (frame < 1174) renderSceneById(ctx, 18, frame);
+  else if (frame < 1200) renderSceneById(ctx, 19, frame);
+  else if (frame < 1236) renderSceneById(ctx, 20, frame);
+  else renderSceneById(ctx, 21, frame);
+};
+
+window.__ready = Promise.all([
+  bgLoadPromise,
+  document.fonts.load('400 64px "PirataOne"'),
+  document.fonts.load('400 64px "AlfaSlabOne"'),
+  document.fonts.load('700 32px "CinzelBold"'),
+  document.fonts.load('800 32px "MontserratBold"'),
+  document.fonts.load('italic 500 48px "AlegreyaItalic"')
+]).then(() => [...document.fonts].filter(f => f.status === 'loaded').map(f => f.family));
+</script>
+</body>
+</html>

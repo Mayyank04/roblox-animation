@@ -20,13 +20,16 @@ roblox-animation/
     │   ├── blocky-shorts-in-this-town/  # "In This Town" blocky 3D shorts skill & SFX
     │   ├── blocky-shorts-nick-smith/    # Blocky Shorts (code or Blender)
     │   ├── gigabyte-blender/            # GigaByte Blender MCP story shorts skill
+    │   ├── petersgang-studio/           # PetersGang Studio 9:16 60fps skill (YTLabs)
     │   ├── roblox-shorts-ia/            # Spanish Blender blocky shorts skill (Nuko)
     │   └── snx-style-skills/            # Snx Style (style, camera movement, 3D bug check)
-    └── roblox-studio/
-        ├── roblox-game-builder/         # Collector simulator builder via Studio MCP
-        ├── roblox-in-this-town/         # "In This Town" stories inside Roblox Studio MCP
-        ├── roblox-story-shorts/         # End-to-end Roblox Studio + Lua + local TTS shorts
-        └── roblox-tiktok/               # 25–30s vertical game promo Shorts/TikTok skill
+    ├── roblox-studio/
+    │   ├── roblox-game-builder/         # Collector simulator builder via Studio MCP
+    │   ├── roblox-in-this-town/         # "In This Town" stories inside Roblox Studio MCP
+    │   ├── roblox-story-shorts/         # End-to-end Roblox Studio + Lua + local TTS shorts
+    │   └── roblox-tiktok/               # 25–30s vertical game promo Shorts/TikTok skill
+    └── video-styles/
+        └── born-in-lore/                # 2D graphic-novel & chibi storytelling video kit (1080p)
 ```
 
 ---
@@ -55,6 +58,7 @@ roblox-animation/
 | [**blocky-shorts-nick-smith**](skills/blender/blocky-shorts-nick-smith) | Turns one idea into a finished vertical 3D blocky story Short in code or Blender. | [README.md](skills/blender/blocky-shorts-nick-smith/README.md) · [SKILL.md](skills/blender/blocky-shorts-nick-smith/SKILL.md) |
 | [**blocky-shorts-in-this-town**](skills/blender/blocky-shorts-in-this-town) | Vertical 9:16 3D comedy storytime shorts ("In this town...") with bundled JS/Python scripts and WAV SFX. | [SKILL.md](skills/blender/blocky-shorts-in-this-town/SKILL.md) |
 | [**gigabyte-blender**](skills/blender/gigabyte-blender) | Builds viral vertical "In this town..." Roblox-style shorts directly inside Blender via MCP. | [SKILL.md](skills/blender/gigabyte-blender/SKILL.md) |
+| [**petersgang-studio**](skills/blender/petersgang-studio) | High-retention 9:16 Roblox story Shorts (`1440×2560 @ 60fps`) production skill for `town-story-engine` (by YTLabs). | [README.md](skills/blender/petersgang-studio/README.md) · [SKILL.md](skills/blender/petersgang-studio/SKILL.md) |
 | [**snx-style-skills**](skills/blender/snx-style-skills) | Three modular Blender skills: R6 blocky style, camera movement choreography, and pre-render 3D bug checks. | [README.md](skills/blender/snx-style-skills/README.md) |
 | [**roblox-shorts-ia**](skills/blender/roblox-shorts-ia) | Spanish-language Blender blocky 3D story shorts workflow with voiceover and subtitles (Nuko). | [LEEME.md](skills/blender/roblox-shorts-ia/LEEME.md) · [SKILL.md](skills/blender/roblox-shorts-ia/SKILL.md) |
 
@@ -66,6 +70,12 @@ roblox-animation/
 | [**roblox-story-shorts**](skills/roblox-studio/roblox-story-shorts) | End-to-end Roblox Studio + Lua + local AI voiceover workflow for ~50s vertical story shorts. | [README.md](skills/roblox-studio/roblox-story-shorts/README.md) · [SKILL.md](skills/roblox-studio/roblox-story-shorts/SKILL.md) |
 | [**roblox-game-builder**](skills/roblox-studio/roblox-game-builder) | Builds a Roblox collector simulator inside Roblox Studio via MCP in structured passes. | [SKILL.md](skills/roblox-studio/roblox-game-builder/SKILL.md) |
 | [**roblox-tiktok**](skills/roblox-studio/roblox-tiktok) | Turns one line into a 25–30s vertical story promo video (TikTok / Shorts / Reels) for a Roblox game. | [SKILL.md](skills/roblox-studio/roblox-tiktok/SKILL.md) |
+
+### 2D & Narrative Video Styles
+
+| Skill | Description | Entry Point |
+| --- | --- | --- |
+| [**born-in-lore**](skills/video-styles/born-in-lore) | 2D graphic-novel and chibi storytelling video kit (`1920×1080 @ 30fps`) with 52 reference frames, fonts, and style guide. | [SKILL.md](skills/video-styles/born-in-lore/SKILL.md) · [README.txt](skills/video-styles/born-in-lore/README.txt) |
 
 ---
 
