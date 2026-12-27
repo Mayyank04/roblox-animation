@@ -13,6 +13,7 @@ roblox-animation/
 │   ├── free-shorts-skill/          # Town Story Engine (free-shorts-skill edition + Sketchfab props)
 │   ├── gigabyte-kit/               # GigaByte Blender Python toolkit
 │   ├── nocodehack-roblox-engine/   # NoCodeHack Roblox Engine (1,100+ GLB assets + skill)
+│   ├── roblox-in-this-town-shorts/ # TypeScript/React blocky 3D "In This Town" shorts engine & SFX
 │   ├── town-story-engine/          # "In this town..." full production engine & Claude skills
 │   └── video-replicate/            # Frame-by-frame video editing replication skill & kits
 └── skills/
@@ -42,6 +43,7 @@ roblox-animation/
 | [**blocky-3d-story-video-antigravity**](engines/blocky-3d-story-video-antigravity) | Three.js, Remotion, Python | Antigravity Edition (9:16 Full HD 1080×1920) of the Blocky 3D Story Video engine with bundled SFX and references. | [SKILL.md](engines/blocky-3d-story-video-antigravity/SKILL.md) · [README.txt](engines/blocky-3d-story-video-antigravity/README.txt) |
 | [**animated-shorts-kit**](engines/animated-shorts-kit) | Three.js, Remotion, TypeScript | Viral-style animated story shorts kit supporting both flat-2D-in-3D toon and blocky 3D styles. | [SKILL.md](engines/animated-shorts-kit/SKILL.md) |
 | [**nocodehack-roblox-engine**](engines/nocodehack-roblox-engine) | Python, GLB/3D Assets | Full Roblox-style 9:16 animation engine with 1,100+ bundled GLB props/characters, audio, and agent skill. | [README.md](engines/nocodehack-roblox-engine/README.md) · [SKILL.md](engines/nocodehack-roblox-engine/skills/roblox-engine/SKILL.md) |
+| [**roblox-in-this-town-shorts**](engines/roblox-in-this-town-shorts) | TypeScript, React, Node.js | Code-driven vertical blocky 3D story shorts engine with places/faces library, 54 OGG SFX, and `.agents` skill. | [AGENTS.md](engines/roblox-in-this-town-shorts/AGENTS.md) · [SKILL.md](engines/roblox-in-this-town-shorts/.agents/skills/roblox-in-this-town-shorts/SKILL.md) |
 | [**town-story-engine**](engines/town-story-engine) | Python, Blender, Claude Skills | End-to-end "In this town..." production engine with character builder, staging, voiceover, and QA skills. | [README.md](engines/town-story-engine/README.md) · [CLAUDE.md](engines/town-story-engine/CLAUDE.md) |
 | [**free-shorts-skill**](engines/free-shorts-skill) | Python, Blender, Claude Skills | Town Story Engine (`free-shorts-skill` edition) with expanded Python scripts, generated facial expressions, and Sketchfab GLB props. | [README.md](engines/free-shorts-skill/README.md) · [CLAUDE.md](engines/free-shorts-skill/CLAUDE.md) · [CHANGELOG.md](engines/free-shorts-skill/CHANGELOG.md) |
 | [**gigabyte-kit**](engines/gigabyte-kit) | Python (Blender) | Modular Blender Python kit (`cast`, `director`, `faces`, `look`, `mats`, `post`, `render`, `story`, `town`). | [gigabyte-kit/](engines/gigabyte-kit) |
