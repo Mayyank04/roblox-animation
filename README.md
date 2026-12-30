@@ -8,6 +8,7 @@ A curated, organized collection of engines, production kits, and AI agent skills
 roblox-animation/
 ├── engines/
 │   ├── animated-shorts-kit/        # Three.js + Remotion viral story shorts kit
+│   ├── aura-reel/                  # Code-only Three.js vertical "aura" VFX reel engine & skill
 │   ├── blocky-3d-story-video/              # Three.js + Remotion blocky 3D story engine & SFX
 │   ├── blocky-3d-story-video-antigravity/  # Blocky 3D Story Video — Antigravity Edition (9:16 Full HD)
 │   ├── free-shorts-skill/          # Town Story Engine (free-shorts-skill edition + Sketchfab props)
@@ -43,6 +44,7 @@ roblox-animation/
 | [**blocky-3d-story-video**](engines/blocky-3d-story-video) | Three.js, Remotion, Python | Blocky 3D story video engine with TTS alignment, storyboard sheets, QA scoring, and bundled sound effects. | [SKILL.md](engines/blocky-3d-story-video/SKILL.md) · [README.txt](engines/blocky-3d-story-video/README.txt) |
 | [**blocky-3d-story-video-antigravity**](engines/blocky-3d-story-video-antigravity) | Three.js, Remotion, Python | Antigravity Edition (9:16 Full HD 1080×1920) of the Blocky 3D Story Video engine with bundled SFX and references. | [SKILL.md](engines/blocky-3d-story-video-antigravity/SKILL.md) · [README.txt](engines/blocky-3d-story-video-antigravity/README.txt) |
 | [**animated-shorts-kit**](engines/animated-shorts-kit) | Three.js, Remotion, TypeScript | Viral-style animated story shorts kit supporting both flat-2D-in-3D toon and blocky 3D styles. | [SKILL.md](engines/animated-shorts-kit/SKILL.md) |
+| [**aura-reel**](engines/aura-reel) | Three.js, Node.js | Code-only vertical "aura" VFX reel engine (9:16, 10–80s) with blocky characters, camera/FX modules, captions, and `SKILL.md`. | [SKILL.md](engines/aura-reel/SKILL.md) |
 | [**nocodehack-roblox-engine**](engines/nocodehack-roblox-engine) | Python, GLB/3D Assets | Full Roblox-style 9:16 animation engine with 1,100+ bundled GLB props/characters, audio, and agent skill. | [README.md](engines/nocodehack-roblox-engine/README.md) · [SKILL.md](engines/nocodehack-roblox-engine/skills/roblox-engine/SKILL.md) |
 | [**roblox-in-this-town-shorts**](engines/roblox-in-this-town-shorts) | TypeScript, React, Node.js | Code-driven vertical blocky 3D story shorts engine with places/faces library, 54 OGG SFX, and `.agents` skill. | [AGENTS.md](engines/roblox-in-this-town-shorts/AGENTS.md) · [SKILL.md](engines/roblox-in-this-town-shorts/.agents/skills/roblox-in-this-town-shorts/SKILL.md) |
 | [**soovwrld-ultimate-animation-kit**](engines/soovwrld-ultimate-animation-kit) | Python, Blender | Cinematic blocky toy-style 3D shorts kit in Blender with rigged characters, night-harbor `set.blend`, FFT ocean water, volumetric fire, and captions. | [README.md](engines/soovwrld-ultimate-animation-kit/README.md) · [SKILL.md](engines/soovwrld-ultimate-animation-kit/SKILL.md) |
