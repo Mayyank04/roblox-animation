@@ -8,10 +8,11 @@ description: Makes vertical "aura" VFX reels (9:16, 10-80 s) with toy-like block
 The user brings an idea in one or two sentences. You do the rest: script, characters, shots, sound, final film. Talk to the user in simple words, never about code.
 
 ## 0. "Install this skill"
+**In a chat (claude.ai, Gemini) or on a computer without a graphics card: read §10 first.** It works there too, in light mode.
 1. If you got a zip: unpack it. The folder with this SKILL.md must end up as `.claude/skills/aura-reel/` inside the user's current folder.
-2. Check that Node 20 or newer is there (`node -v`). If not, ask the user to install it from nodejs.org and wait.
-3. Make the work folder and test it (never work inside the skill): copy `engine/` to `reel/engine/`, then in `reel/engine/`: `node setup.mjs` (1-3 minutes, downloads the packages and a headless browser, ffmpeg only if it is missing), then `S=.4 Q=.8 node render.mjs still out/test 1.2 6.9`.
-4. Look at the test pictures yourself, show them, and say: "Ready." If pictures take more than about 30 s each, the graphics card is not used: say that a film will take long on this computer.
+2. Check that Node 18 or newer is there (`node -v`). If not, ask the user to install it from nodejs.org and wait.
+3. Make the work folder and test it (never work inside the skill): copy `engine/` to `reel/engine/`, then in `reel/engine/`: `node setup.mjs` (under a minute to 3 minutes; it downloads only what is missing: the headless browser and ffmpeg. No packages, Three.js is in `engine/vendor/`), then `S=.4 Q=.8 node render.mjs still out/test 1.2 6.9`.
+4. `setup.mjs` says if there is a graphics card. Without one it switches the light mode on by itself (§10). Look at the test pictures yourself, show them, and say: "Ready."
 5. **The song, once.** These reels live from one sound: **"Aura Eyes"** (remastered / slowed phonk). It belongs to its makers (released by BRUTAL and MOG), so the file is not in this skill. Say in simple words: "This kind of reel needs the song Aura Eyes. Put your song file into the folder `music` and I use it in every reel, with the drop exactly on the hit. No file? Then I give you a version without the song and you add Aura Eyes inside Instagram or TikTok." Put the file into the `music/` folder of this skill (all later reels find it there) and run `node song.mjs` in `reel/engine/`: it shows the drops. Then: "Tell me your story."
    Never download the song from a video site yourself, and tell the user once that posting it needs the right to use it (a licence, or the song from the app's own music library).
 
@@ -167,3 +168,16 @@ S = size, Q = quality, M = film file, LEN = seconds, last number = browsers at t
 - Read the list it prints: every line "DROP on the hit" must have the second of the contact frame. Leave 3 s before a big hit without a new sentence, so the build can be heard.
 - `"NO SONG FILE"` in the output = its own beat was used. The film has full sound then, but it is not the sound of this kind of reel: tell the user, ask for the file, and run the two commands again. No new picture is needed.
 - The user wants the song inside Instagram or TikTok: give the `_no-song` file and the second where the drop has to land (printed in the last line).
+
+## 10. In a chat, or without a graphics card: light mode
+`setup.mjs` finds it out and writes `mode.json`. The film files stay the same, only the drawing gets lighter: 540x960 for the 3D part, captions and light in full 1080x1920, coarser shapes, small soft shadow maps, 2 layers per picture and more only where something moves fast, lens blur made from the depth. Measured with the 11.6 s starter film (278 pictures): **Claude chat** 2.5 to 5 seconds per picture, 12 to 24 minutes for the pictures, about 30 minutes in all. **Gemini** (Pro account, its computer has 2 processor cores) about 26 seconds per picture (14 to 44, depending on the shot), 2 hours 17 minutes in all for the same film. `LITE=1` or `LITE=0` in front of a command overrules it.
+1. **Set up:** unpack the zip in the chat computer, copy `engine/` to a work folder, `node setup.mjs`. It needs no internet, no npm and no local web server: Three.js is in the skill, the film page opens straight from the disk, and it takes the browser that is already there (`/opt/pw-browsers`, playwright folders, chromium or chrome). Found another one? `SHELL_EXE=<path>`. Do not rewrite the engine and do not search for speed, that is done already. If something fails, read the message, fix only that, and say what it was.
+2. **Test:** `node render.mjs still out/test 1.2 6.9 7`. The first picture is always slow (it prepares the materials), the third shows the real time per picture. Tell the user: time per picture x 24 x seconds of film.
+3. **Length:** 8-15 s for the first reel. A 60-80 s story works in parts of about 10 s, but takes long: say how long before you start.
+4. **Render in the background from the first try**, because a chat command is stopped after a few minutes. Only one render at a time: in Gemini all chats of one account share the same computer, so a second render makes both slow, and closing all browsers (`pkill chromium`) in one chat kills the film of the other. The film is saved every 2 seconds of film and goes on where it stopped:
+   `RESUME=1 M=./film_x.js LEN=11.6 nohup node render.mjs video out/film.mp4 1 > out/film.log 2>&1 &`
+   Then look at `out/film.log` every 3-4 minutes. Stopped? Start the same line again.
+5. **Draft:** `FPS=12` in front halves the time. For the finished film use 24. A draft with another FPS or size needs its own file name.
+6. **Sound and finish** as in §8. `finish.mjs` makes 1080x1920 out of the light film. Give the user the finished MP4 in the chat.
+7. Work with stills until framing and light are right. Only then render the film, once.
+8. The same story later on a computer with a graphics card (Claude desktop app, Code) gives the sharp full version: same film file, `S=1 Q=1`.
