@@ -17,6 +17,7 @@ roblox-animation/
 │   ├── roblox-in-this-town-shorts/ # TypeScript/React blocky 3D "In This Town" shorts engine & SFX
 │   ├── soovwrld-ultimate-animation-kit/ # Cinematic Blender blocky 3D kit (rigged cast, harbor set, FFT ocean)
 │   ├── town-story-engine/          # "In this town..." full production engine & Claude skills
+│   ├── trend-reel-3d-style/        # Trending meme reel remake engine (glossy yellow-noob Roblox 3D + RIFE)
 │   └── video-replicate/            # Frame-by-frame video editing replication skill & kits
 └── skills/
     ├── blender/
@@ -50,6 +51,7 @@ roblox-animation/
 | [**soovwrld-ultimate-animation-kit**](engines/soovwrld-ultimate-animation-kit) | Python, Blender | Cinematic blocky toy-style 3D shorts kit in Blender with rigged characters, night-harbor `set.blend`, FFT ocean water, volumetric fire, and captions. | [README.md](engines/soovwrld-ultimate-animation-kit/README.md) · [SKILL.md](engines/soovwrld-ultimate-animation-kit/SKILL.md) |
 | [**town-story-engine**](engines/town-story-engine) | Python, Blender, Claude Skills | End-to-end "In this town..." production engine with character builder, staging, voiceover, and QA skills. | [README.md](engines/town-story-engine/README.md) · [CLAUDE.md](engines/town-story-engine/CLAUDE.md) |
 | [**free-shorts-skill**](engines/free-shorts-skill) | Python, Blender, Claude Skills | Town Story Engine (`free-shorts-skill` edition) with expanded Python scripts, generated facial expressions, and Sketchfab GLB props. | [README.md](engines/free-shorts-skill/README.md) · [CLAUDE.md](engines/free-shorts-skill/CLAUDE.md) · [CHANGELOG.md](engines/free-shorts-skill/CHANGELOG.md) |
+| [**trend-reel-3d-style**](engines/trend-reel-3d-style) | Python, Blender, RIFE | Remakes trending meme reels (TikTok / Reels / Shorts) as glossy yellow-noob Roblox 3D animations with 104 MP3 SFX and RIFE interpolation. | [SKILL.md](engines/trend-reel-3d-style/SKILL.md) |
 | [**gigabyte-kit**](engines/gigabyte-kit) | Python (Blender) | Modular Blender Python kit (`cast`, `director`, `faces`, `look`, `mats`, `post`, `render`, `story`, `town`). | [gigabyte-kit/](engines/gigabyte-kit) |
 | [**video-replicate**](engines/video-replicate) | JavaScript, FFmpeg, Assets | Skill and asset library for replicating the editing of a reference video shot-by-shot and frame-by-frame. | [README.md](engines/video-replicate/README.md) · [SKILL.md](engines/video-replicate/SKILL.md) |
 
